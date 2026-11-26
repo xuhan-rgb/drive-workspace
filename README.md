@@ -4,11 +4,11 @@ A fast, lightweight native Linux desktop client for Google Drive built with **Ru
 
 ## Visual Overview
 
-### 1. Desktop UI Layout (Editable Vector SVG)
+### 1. Desktop UI Layout
 
-![Drive Workspace Desktop UI Preview](assets/ui-preview.svg)
+![Drive Workspace Desktop UI Preview](assets/ui-preview.png)
 
-> Source: [`assets/ui-preview.svg`](assets/ui-preview.svg) — pure hand-authored SVG code that can be modified directly in any editor.
+> Editable vector source: [`assets/ui-preview.svg`](assets/ui-preview.svg) — modify the SVG code directly and re-export PNG via headless Chrome (`google-chrome --headless --force-device-scale-factor=2 --window-size=960,560 --default-background-color=00000000 --screenshot=assets/ui-preview.png file://$PWD/assets/ui-preview.svg`).
 
 ### 2. Concurrency & System Architecture
 
