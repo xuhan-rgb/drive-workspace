@@ -1,4 +1,5 @@
 /target/
+/dist/
 client.json
 session.json
 client_secret*.json
