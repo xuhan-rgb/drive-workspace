@@ -1,0 +1,6 @@
+/target/
+client.json
+session.json
+client_secret*.json
+*.tmp
+*.bak
