@@ -4,29 +4,11 @@ A fast, lightweight native Linux desktop client for Google Drive built with **Ru
 
 ## Visual Overview
 
-### 1. Desktop UI Layout
+### 1. Desktop UI Layout (Editable Vector SVG)
 
-```text
-┌──────────────────────────────────────────────────────────────────────────────────┐
-│ [Drive] Drive Workspace (My Drive · 12 项)                 [ 👤 user@gmail.com ] │
-├────────────────────┬─────────────────────────────────────────────────────────────┤
-│ [  + 新建  ]       │ [<][>][^][↻] ( My Drive > Docs )       [↓][🗑]       [ 🔍 ] │
-│                    ├─────────────────────────────────────────────────────────────┤
-│ 🖴 My Drive     >  │ ━━━━━━━━━━━━ (3px overlay loading bar when syncing)         │
-│                    │ 名称                           类型     修改时间        大小 │
-│ 👥 与我共享         │ ─────────────────────────────────────────────────────────── │
-│ 🕒 最近使用         │ 📁 Research                   文件夹   今天 11:20       — ⋮ │
-│ ★  已加星标         │ 📦 demo.zip                   压缩包   今天 11:31 3.9 MiB ⋮ │
-│ 🗑 回收站           │ 📝 notes.md                   Markdown 02-18 20:06 12 KiB ⋮ │
-│                    │ 🖼 diagram.png                图片     02-12 09:15 1.4 MiB ⋮ │
-│ 🔄 传输列表   [ 2 ] │                                                             │
-│                    │   (Switch to "传输列表" for: 正在上传 | 正在下载 | 传输完成)    │
-│ ────────────────── │   (Switch to "回收站" for: 30天横幅 | 还原 | 彻底删除 | 清空)   │
-│ ▓▓▓▓░░░░░░░░░░░░░░ │                                                             │
-│ 已用 3.2 GB / 15 GB├─────────────────────────────────────────────────────────────┤
-│                    │ ⠋ 共 12 项 · 已选 1 项 (3.9 MiB)                             │
-└────────────────────┴─────────────────────────────────────────────────────────────┘
-```
+![Drive Workspace Desktop UI Preview](assets/ui-preview.svg)
+
+> Source: [`assets/ui-preview.svg`](assets/ui-preview.svg) — pure hand-authored SVG code that can be modified directly in any editor.
 
 ### 2. Concurrency & System Architecture
 
