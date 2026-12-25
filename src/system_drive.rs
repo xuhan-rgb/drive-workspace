@@ -227,6 +227,21 @@ fn copy(
     )?;
     Ok(())
 }
+pub fn preview_text(uri: &str, path: &Path, cancel: &gio::Cancellable) -> JobResult<()> {
+    read_text_prefix(&folder_file(uri)?, path, cancel)
+}
+
+fn read_text_prefix(file: &gio::File, path: &Path, cancel: &gio::Cancellable) -> JobResult<()> {
+    let stream = file.read(Some(cancel))?;
+    let mut bytes = vec![0; crate::drive::TEXT_LIMIT + 1];
+    let (n, error) = stream.read_all(&mut bytes, Some(cancel))?;
+    if let Some(error) = error {
+        return Err(error.into());
+    }
+    std::fs::write(path, &bytes[..n])?;
+    Ok(())
+}
+
 pub fn download_reporting(
     uri: &str,
     path: &Path,
@@ -265,6 +280,19 @@ mod tests {
         for folder in rows.iter().filter(|row| row.is_dir).take(1) {
             let contents = list(&folder.id).unwrap();
             println!("Opened a cloud folder, {} entries", contents.len());
+        }
+    }
+
+    #[test]
+    fn gio_text_preview_stops_at_limit_and_handles_short_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        let dst = dir.path().join("preview");
+        let limit = crate::drive::TEXT_LIMIT;
+        for size in [0, 5, limit, limit + 512] {
+            std::fs::write(&src, vec![b'a'; size]).unwrap();
+            read_text_prefix(&gio::File::for_path(&src), &dst, &gio::Cancellable::new()).unwrap();
+            assert_eq!(dst.metadata().unwrap().len() as usize, size.min(limit + 1));
         }
     }
 

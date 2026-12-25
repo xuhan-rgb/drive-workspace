@@ -1,9 +1,13 @@
-//! Per-transfer admission control driven by observed throughput and server feedback.
-use std::sync::{Condvar, Mutex};
+//! Shared upload and download limits with a combined process-wide ceiling.
+use std::sync::{Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 pub const MAX: usize = 48;
 const WINDOW: Duration = Duration::from_secs(4);
+
+static TOTAL: LazyLock<Limit> = LazyLock::new(|| Limit::with_initial(MAX));
+pub static UPLOADS: LazyLock<Limit> = LazyLock::new(Limit::new);
+pub static DOWNLOADS: LazyLock<Limit> = LazyLock::new(|| Limit::with_initial(12));
 
 pub struct Limit {
     state: Mutex<State>,
@@ -111,7 +115,25 @@ impl Limit {
             changed: Condvar::new(),
         }
     }
-    pub fn enter(&self, stop: impl Fn() -> bool) -> Option<Permit<'_>> {
+    pub fn enter_transfer(&self, stop: impl Fn() -> bool) -> Option<TransferPermit<'_>> {
+        self.enter_with_total(&TOTAL, stop)
+    }
+
+    fn enter_with_total<'a>(
+        &'a self,
+        total: &'a Limit,
+        stop: impl Fn() -> bool,
+    ) -> Option<TransferPermit<'a>> {
+        // A throttled direction must not reserve space from the other one.
+        let direction = self.enter(&stop)?;
+        let combined = total.enter(stop)?;
+        Some(TransferPermit {
+            direction,
+            _combined: combined,
+        })
+    }
+
+    fn enter(&self, stop: impl Fn() -> bool) -> Option<Permit<'_>> {
         let mut s = self.state.lock().unwrap();
         loop {
             if stop() {
@@ -133,6 +155,21 @@ impl Limit {
         }
     }
 }
+pub struct TransferPermit<'a> {
+    direction: Permit<'a>,
+    _combined: Permit<'a>,
+}
+
+impl TransferPermit<'_> {
+    pub fn success(&self, bytes: u64) {
+        self.direction.success(bytes);
+    }
+
+    pub fn throttle(&self, delay: Duration) {
+        self.direction.throttle(delay);
+    }
+}
+
 pub struct Permit<'a>(&'a Limit);
 impl Permit<'_> {
     pub fn success(&self, bytes: u64) {
@@ -152,6 +189,37 @@ impl Drop for Permit<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mixed_tasks_share_ceiling_and_cancel_without_leaking_slots() {
+        let total = Limit::with_initial(2);
+        let uploads = Limit::new();
+        let downloads = Limit::new();
+        let up = uploads.enter_with_total(&total, || false).unwrap();
+        let down = downloads.enter_with_total(&total, || false).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                downloads
+                    .enter_with_total(&total, || {
+                        let _ = tx.send(());
+                        stop.load(std::sync::atomic::Ordering::Acquire)
+                    })
+                    .is_none()
+            });
+            // One check at each gate, followed by a check after waiting at the ceiling.
+            for _ in 0..3 {
+                rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            stop.store(true, std::sync::atomic::Ordering::Release);
+            assert!(waiter.join().unwrap());
+        });
+        assert_eq!(downloads.state.lock().unwrap().active, 1);
+        assert_eq!(total.state.lock().unwrap().active, 2);
+        drop((up, down));
+        assert_eq!(total.state.lock().unwrap().active, 0);
+    }
+
     #[test]
     fn download_starts_lower_and_probes_fewer_requests_at_the_ceiling() {
         let l = Limit::with_initial(12);

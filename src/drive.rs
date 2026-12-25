@@ -17,7 +17,7 @@ use std::sync::{
 };
 use std::{
     fs::{self, File},
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     net::TcpListener,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
@@ -27,6 +27,7 @@ use std::{
 };
 
 use crate::parallel;
+pub mod sync;
 const API: &str = "https://www.googleapis.com/drive/v3/files";
 const TOKEN: &str = "https://oauth2.googleapis.com/token";
 #[derive(Deserialize)]
@@ -91,14 +92,18 @@ fn checked(r: Response) -> JobResult<Response> {
     }
     let status = r.status();
     let j = r.json::<serde_json::Value>().unwrap_or_default();
-    Err(format!(
+    Err(google_error(status, j))
+}
+
+fn google_error(status: reqwest::StatusCode, j: serde_json::Value) -> Box<dyn std::error::Error> {
+    format!(
         "Google {status}: {}",
         j.pointer("/error/message")
             .or_else(|| j.get("error_description"))
             .and_then(|v| v.as_str())
             .unwrap_or("请求失败")
     )
-    .into())
+    .into()
 }
 fn now() -> u64 {
     SystemTime::now()
@@ -249,6 +254,8 @@ fn connection() -> JobResult<(Client, String)> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Page {
+    #[serde(default)]
+    incomplete_search: bool,
     files: Vec<Item>,
     next_page_token: Option<String>,
 }
@@ -349,11 +356,11 @@ fn cached_system_token(account: &str, uri: &str) -> JobResult<String> {
     Ok(token)
 }
 
-fn list_system_fast(folder: &str) -> JobResult<Vec<Entry>> {
+fn list_system_fast(folder: &str, cancel: Option<&gio::Cancellable>) -> JobResult<Vec<Entry>> {
     let (account, folder_id) = system_file_identity(folder).ok_or("虚拟目录")?;
     let token = cached_system_token(account, folder)?;
     let client = shared_http()?;
-    let mut entries = list_at(&client, &token, API, folder_id)?;
+    let mut entries = list_at_with_cancel(&client, &token, API, folder_id, cancel)?;
     let base = folder.trim_end_matches('/');
     for entry in &mut entries {
         entry.id = format!("{base}/{}", entry.id);
@@ -575,11 +582,56 @@ fn cached_first_system_account() -> JobResult<String> {
     Ok(uri)
 }
 
+fn run_cancellable<T>(
+    runtime: &tokio::runtime::Runtime,
+    cancel: &gio::Cancellable,
+    work: impl std::future::Future<Output = JobResult<T>>,
+) -> JobResult<T> {
+    let (send, signal) = tokio::sync::oneshot::channel();
+    let handler = cancel.connect_cancelled(move |_| {
+        let _ = send.send(());
+    });
+    let result = runtime.block_on(async {
+        tokio::select! {
+            biased;
+            _=signal=>Err("请求已取消".into()),
+            result=work=>result,
+        }
+    });
+    if let Some(handler) = handler {
+        cancel.disconnect_cancelled(handler);
+    }
+    result
+}
+
+fn listing_page(
+    client: &Client,
+    api: &str,
+    token: &str,
+    query: &impl Serialize,
+    cancel: Option<&gio::Cancellable>,
+) -> JobResult<Page> {
+    let Some(cancel) = cancel else {
+        return Ok(checked(client.get(api).bearer_auth(token).query(query).send()?)?.json()?);
+    };
+    ensure_active(cancel)?;
+    let request = shared_async_http()?.get(api).bearer_auth(token).query(query);
+    run_cancellable(shared_runtime()?, cancel, async {
+        let response = request.send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(google_error(status, response.json().await.unwrap_or_default()));
+        }
+        Ok(response.json().await?)
+    })
+}
+
 fn list_special_view_with(
     client: &Client,
     token: &str,
     base_prefix: Option<&str>,
     view: &str,
+    cancel: Option<&gio::Cancellable>,
 ) -> JobResult<Vec<Entry>> {
     let (query, order_by, limit) = match view {
         "view:shared" => ("sharedWithMe = true and trashed = false", "sharedWithMeTime desc", 200),
@@ -602,19 +654,11 @@ fn list_special_view_with(
     } else {
         "files(id,name,mimeType,size,modifiedTime,sha256Checksum)"
     };
-    let result: Page = checked(
-        client
-            .get(API)
-            .bearer_auth(token)
-            .query(&[
-                ("q", query),
-                ("fields", fields),
-                ("orderBy", order_by),
-                ("pageSize", &limit.to_string()),
-            ])
-            .send()?,
-    )?
-    .json()?;
+    let result = listing_page(
+        client, API, token,
+        &[("q", query), ("fields", fields), ("orderBy", order_by), ("pageSize", &limit.to_string())],
+        cancel,
+    )?;
     let mut entries = Vec::with_capacity(result.files.len());
     for f in result.files {
         let modified = if view == "view:trash" {
@@ -670,24 +714,25 @@ fn special_view_auth() -> JobResult<(Client, String, Option<String>)> {
     }
 }
 
-fn list_special_view(view: &str) -> JobResult<Vec<Entry>> {
+fn list_special_view(view: &str, cancel: Option<&gio::Cancellable>) -> JobResult<Vec<Entry>> {
     let (client, token, base_prefix) = special_view_auth()?;
-    list_special_view_with(&client, &token, base_prefix.as_deref(), view)
+    list_special_view_with(&client, &token, base_prefix.as_deref(), view, cancel)
 }
+
+pub const SPECIAL_VIEWS: [&str; 4] = ["view:shared", "view:recent", "view:starred", "view:trash"];
 
 pub fn prefetch_special_views() -> Vec<(String, Vec<Entry>)> {
     let Ok((client, token, base_prefix)) = special_view_auth() else {
         return Vec::new();
     };
-    const VIEWS: [&str; 4] = ["view:shared", "view:recent", "view:starred", "view:trash"];
     let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(4).build() else {
         return Vec::new();
     };
     pool.install(|| {
-        VIEWS
+        SPECIAL_VIEWS
             .par_iter()
             .filter_map(|&view| {
-                list_special_view_with(&client, &token, base_prefix.as_deref(), view)
+                list_special_view_with(&client, &token, base_prefix.as_deref(), view, None)
                     .ok()
                     .map(|entries| (view.to_owned(), entries))
             })
@@ -697,10 +742,10 @@ pub fn prefetch_special_views() -> Vec<(String, Vec<Entry>)> {
 
 pub fn list(folder: &str) -> JobResult<Vec<Entry>> {
     if folder.starts_with("view:") {
-        return list_special_view(folder);
+        return list_special_view(folder, None);
     }
     if uses_system_account() {
-        if let Ok(entries) = list_system_fast(folder) {
+        if let Ok(entries) = list_system_fast(folder, None) {
             return Ok(entries);
         }
         return crate::system_drive::list(folder);
@@ -712,38 +757,50 @@ pub fn list(folder: &str) -> JobResult<Vec<Entry>> {
 pub fn list_cancellable(folder: &str, cancel: &gio::Cancellable) -> JobResult<Vec<Entry>> {
     ensure_active(cancel)?;
     if folder.starts_with("view:") {
-        let entries = list_special_view(folder)?;
+        let entries = list_special_view(folder, Some(cancel))?;
         ensure_active(cancel)?;
         return Ok(entries);
     }
     if uses_system_account() {
-        if let Ok(entries) = list_system_fast(folder) {
+        if let Ok(entries) = list_system_fast(folder, Some(cancel)) {
             ensure_active(cancel)?;
             return Ok(entries);
         }
+        ensure_active(cancel)?;
         return crate::system_drive::list_cancellable(folder, Some(cancel));
     }
     let (c, t) = connection()?;
-    let entries = list_at(&c, &t, API, folder)?;
+    let entries = list_at_with_cancel(&c, &t, API, folder, Some(cancel))?;
     ensure_active(cancel)?;
     Ok(entries)
 }
 fn list_at(c: &Client, t: &str, api: &str, folder: &str) -> JobResult<Vec<Entry>> {
+    list_at_with_cancel(c, t, api, folder, None)
+}
+
+fn list_at_with_cancel(
+    c: &Client, t: &str, api: &str, folder: &str, cancel: Option<&gio::Cancellable>,
+) -> JobResult<Vec<Entry>> {
     let mut page = String::new();
     let mut entries = Vec::new();
     loop {
-        let mut req = c.get(api).bearer_auth(t).query(&[
+        let mut query = vec![
             ("q", format!("'{folder}' in parents and trashed = false")),
             (
                 "fields",
-                "nextPageToken,files(id,name,mimeType,size,modifiedTime,sha256Checksum)".into(),
+                "incompleteSearch,nextPageToken,files(id,name,mimeType,size,modifiedTime,sha256Checksum)".into(),
             ),
+            ("supportsAllDrives", "true".into()),
+            ("includeItemsFromAllDrives", "true".into()),
             ("pageSize", "1000".into()),
-        ]);
+        ];
         if !page.is_empty() {
-            req = req.query(&[("pageToken", &page)])
+            query.push(("pageToken", page));
         }
-        let result: Page = checked(req.send()?)?.json()?;
+        let result = listing_page(c, api, t, &query, cancel)?;
+        if result.incomplete_search {
+            return Err("云端目录返回不完整，已停止本次操作".into());
+        }
         for f in result.files {
             let modified = f
                 .modified_time
@@ -938,7 +995,12 @@ fn copy_folder_recursive(
     name: &str,
     dest_parent: &str,
     token: &str,
+    destination: &str,
 ) -> JobResult<()> {
+    // The destination may have moved since the ancestor check.
+    if folder_id == destination {
+        return Err("不能将文件夹复制到自身或其子目录".into());
+    }
     let created: serde_json::Value = checked(
         client
             .post(api)
@@ -955,7 +1017,9 @@ fn copy_folder_recursive(
     let children = list_at(client, token, api, folder_id)?;
     for child in children {
         if child.is_dir {
-            copy_folder_recursive(client, api, &child.id, &child.name, new_parent, token)?;
+            copy_folder_recursive(
+                client, api, &child.id, &child.name, new_parent, token, destination,
+            )?;
         } else {
             copy_file_at(client, api, &child.id, &child.name, new_parent, token)?;
         }
@@ -1023,26 +1087,58 @@ pub fn copy_items(items: Vec<(String, String, bool)>, dest_folder: &str) -> JobR
         let (c, tok) = connection()?;
         (c, dest_folder.to_owned(), tok)
     };
+    let mut items = items;
+    if system {
+        for (id, name, _) in &mut items {
+            *id = resolve_system_target(id).map_err(|e| format!("{name}：{e}"))?.0;
+        }
+    }
+    copy_items_at(&client, API, &token, items, &dest_id)
+}
+
+fn copy_items_at(
+    client: &Client,
+    api: &str,
+    token: &str,
+    items: Vec<(String, String, bool)>,
+    dest_id: &str,
+) -> JobResult<()> {
+    if items.iter().any(|(_, _, dir)| *dir) {
+        #[derive(Deserialize)]
+        struct Parents {
+            #[serde(default)]
+            parents: Vec<String>,
+        }
+        let mut pending = vec![dest_id.to_owned()];
+        let mut visited = std::collections::HashSet::new();
+        while let Some(id) = pending.pop() {
+            if let Some((_, name, _)) = items.iter().find(|(src, _, dir)| *dir && *src == id) {
+                return Err(format!("{name}：不能将文件夹复制到自身或其子目录").into());
+            }
+            if id == "root" || !visited.insert(id.clone()) {
+                continue;
+            }
+            let metadata: Parents = checked(
+                client
+                    .get(format!("{api}/{id}"))
+                    .bearer_auth(token)
+                    .query(&[("fields", "parents"), ("supportsAllDrives", "true")])
+                    .send()?,
+            )?
+            .json()?;
+            pending.extend(metadata.parents);
+        }
+    }
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(items.len().clamp(1, 6))
         .build()?;
     pool.install(|| {
-        items.into_par_iter().try_for_each(|(raw_id, name, is_dir)| {
-            let drive_id = if system {
-                resolve_system_target(&raw_id)
-                    .map(|(id, _)| id)
-                    .map_err(|e| format!("{name}：{e}"))?
-            } else {
-                raw_id
-            };
+        items.into_par_iter().try_for_each(|(drive_id, name, is_dir)| {
             if is_dir {
-                if drive_id == dest_id {
-                    return Err(format!("{name}：不能将文件夹复制到自身"));
-                }
-                copy_folder_recursive(&client, API, &drive_id, &name, &dest_id, &token)
+                copy_folder_recursive(client, api, &drive_id, &name, dest_id, token, dest_id)
                     .map_err(|e| format!("{name}：{e}"))?;
             } else {
-                copy_file_at(&client, API, &drive_id, &name, &dest_id, &token)
+                copy_file_at(client, api, &drive_id, &name, dest_id, token)
                     .map_err(|e| format!("{name}：{e}"))?;
             }
             Ok::<(), String>(())
@@ -1312,7 +1408,7 @@ fn send_batch(
         counts: Mutex::new((0, 0)),
         throttler: Mutex::new(ProgressThrottler::new(Duration::from_millis(100))),
         total,
-        limit: parallel::Limit::new(),
+        limit: &parallel::UPLOADS,
         stopped: AtomicBool::new(false),
         cancel,
     };
@@ -1344,7 +1440,7 @@ struct UploadBatch<'a> {
     counts: Mutex<(u64, usize)>,
     throttler: Mutex<ProgressThrottler>,
     total: usize,
-    limit: parallel::Limit,
+    limit: &'static parallel::Limit,
     stopped: AtomicBool,
     cancel: &'a gio::Cancellable,
 }
@@ -1354,10 +1450,18 @@ impl UploadBatch<'_> {
         request: reqwest::blocking::RequestBuilder,
         bytes: u64,
     ) -> JobResult<Response> {
+        checked(self.send_request(request, bytes)?)
+    }
+
+    fn send_request(
+        &self,
+        request: reqwest::blocking::RequestBuilder,
+        bytes: u64,
+    ) -> JobResult<Response> {
         for attempt in 0..4 {
             let permit = self
                 .limit
-                .enter(|| self.cancel.is_cancelled() || self.stopped.load(Ordering::Acquire))
+                .enter_transfer(|| self.cancel.is_cancelled() || self.stopped.load(Ordering::Acquire))
                 .ok_or("上传队列已停止")?;
             let response = request.try_clone().ok_or("请求无法重放")?.send()?;
             let status = response.status().as_u16();
@@ -1366,7 +1470,7 @@ impl UploadBatch<'_> {
                 return Ok(response);
             }
             if status != 403 && status != 429 {
-                return checked(response);
+                return Ok(response);
             }
             let retry = response
                 .headers()
@@ -1439,26 +1543,30 @@ impl UploadBatch<'_> {
         self.children(child, children).map_err(Into::into)
     }
     fn file(&self, folder: &str, path: &Path) -> JobResult<()> {
-        let c = self.client;
-        let t = self.token;
-        let mut file = File::open(path)?;
+        let request = self.client.post("https://www.googleapis.com/upload/drive/v3/files")
+            .bearer_auth(self.token);
+        let metadata = serde_json::json!({"name": upload_name(path)?, "parents": [folder]});
+        self.upload_file(File::open(path)?, request, metadata).map(|_| ())
+    }
+
+    fn upload_file(
+        &self,
+        mut file: File,
+        request: reqwest::blocking::RequestBuilder,
+        metadata: serde_json::Value,
+    ) -> JobResult<Response> {
         let size = file.metadata()?.len();
-        let name = path
-            .file_name()
-            .and_then(|v| v.to_str())
-            .ok_or("无效文件名")?;
         if size <= 5_000_000 {
             let boundary = random()?;
             let mut body = Vec::with_capacity(size as usize + 512);
-            write!(body,"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{}\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n",serde_json::json!({"name":name,"parents":[folder]}))?;
+            write!(body,"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{}\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n",metadata)?;
             let actual = std::io::copy(&mut file.take(size + 1), &mut body)?;
             if actual != size {
                 return Err("上传期间源文件大小发生变化".into());
             }
             write!(body, "\r\n--{boundary}--\r\n")?;
-            self.request(
-                c.post("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart")
-                    .bearer_auth(t)
+            let response = self.request(
+                request.query(&[("uploadType", "multipart")])
                     .header(
                         "Content-Type",
                         format!("multipart/related; boundary={boundary}"),
@@ -1467,13 +1575,12 @@ impl UploadBatch<'_> {
                 actual,
             )?;
             self.advance(actual, true);
-            return Ok(());
+            return Ok(response);
         }
         let res = self.request(
-            c.post("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable")
-                .bearer_auth(&t)
+            request.query(&[("uploadType", "resumable")])
                 .header("X-Upload-Content-Length", size)
-                .json(&serde_json::json!({"name":name,"parents":[folder]})),
+                .json(&metadata),
             0,
         )?;
         let url = Url::parse(
@@ -1490,41 +1597,98 @@ impl UploadBatch<'_> {
             return Err("无效上传地址".into());
         }
 
+        self.upload_chunks(&mut file, size, &url)
+    }
+
+    fn upload_chunks(&self, file: &mut File, size: u64, url: &Url) -> JobResult<Response> {
         let mut offset = 0;
-        let mut buf = vec![0u8; 8 * 1024 * 1024];
+        let mut failures = 0;
+        let mut probe = false;
+        let mut end = 0;
         loop {
             ensure_active(self.cancel)?;
-            let n = (size - offset).min(buf.len() as u64) as usize;
-            file.read_exact(&mut buf[..n])?;
-            let mut req = c.put(url.clone()).bearer_auth(&t).body(buf[..n].to_vec());
-            if n > 0 {
-                req = req.header(
-                    "Content-Range",
-                    format!("bytes {}-{}/{}", offset, offset + n as u64 - 1, size),
-                )
+            if failures > 3 {
+                return Err("上传会话多次未能确认进度，请刷新目录后重试".into());
             }
-            let res = self.request(req, n as u64)?;
-            offset += n as u64;
-            if res.status().as_u16() == 308 {
-                let expected = format!("bytes=0-{}", offset.saturating_sub(1));
-                if offset >= size
-                    || res.headers().get("range").and_then(|v| v.to_str().ok())
-                        != Some(expected.as_str())
-                {
-                    return Err("上传进度未确认，请刷新目录后重试".into());
+            if failures > 0 {
+                for _ in 0..(10 << (failures - 1)) {
+                    ensure_active(self.cancel)?;
+                    if self.stopped.load(Ordering::Acquire) {
+                        return Err("上传队列已停止".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
                 }
+            }
+            let req = self.client.put(url.clone()).bearer_auth(self.token);
+            let req = if probe {
+                req.header("Content-Length", 0)
+                    .header("Content-Range", format!("bytes */{size}"))
             } else {
-                checked(res)?;
-                if offset != size {
-                    return Err("服务提前结束上传".into());
+                let n = (size - offset).min(8 * 1024 * 1024);
+                end = offset + n;
+                file.seek(SeekFrom::Start(offset))?;
+                let mut data = vec![0; n as usize];
+                file.read_exact(&mut data)?;
+                req.header(
+                    "Content-Range",
+                    format!("bytes {offset}-{}/{size}", end - 1),
+                )
+                .body(data)
+            };
+            // A lost acknowledgement may mean the server already committed this chunk.
+            let response = match self.send_request(req, if probe { 0 } else { end - offset }) {
+                Ok(r) if !r.status().is_server_error() => r,
+                Err(e)
+                    if !e.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+                        e.is_timeout() || e.is_connect() || e.is_request() || e.is_body()
+                    }) =>
+                {
+                    return Err(e)
                 }
-                self.advance(n as u64, true);
-                return Ok(());
+                _ => {
+                    failures += 1;
+                    probe = true;
+                    continue;
+                }
+            };
+            match response.status().as_u16() {
+                200 | 201 if end == size => {
+                    self.advance(size - offset, true);
+                    return Ok(response);
+                }
+                308 => {
+                    let next = match response.headers().get("range") {
+                        None => 0,
+                        Some(range) => range
+                            .to_str()?
+                            .strip_prefix("bytes=0-")
+                            .and_then(|last| last.parse::<u64>().ok())
+                            .and_then(|last| last.checked_add(1))
+                            .ok_or("无效的上传进度")?,
+                    };
+                    if next < offset || next > end || next >= size {
+                        return Err("服务器返回的上传进度与文件不符".into());
+                    }
+                    if next > offset {
+                        self.advance(next - offset, false);
+                        offset = next;
+                        failures = 0;
+                    } else if !probe {
+                        failures += 1;
+                    }
+                    probe = false;
+                }
+                404 | 410 => return Err("上传会话已失效，请刷新目录后重试".into()),
+                _ => {
+                    checked(response)?;
+                    return Err("上传完成状态未确认".into());
+                }
             }
-            self.advance(n as u64, false);
         }
     }
 }
+pub const TEXT_LIMIT: usize = 1024 * 1024;
+
 pub fn download_cancellable(
     id: &str,
     mime: &str,
@@ -1533,25 +1697,42 @@ pub fn download_cancellable(
     events: &Sender<Event>,
     cancel: &gio::Cancellable,
 ) -> JobResult<()> {
+    download_to(id, mime, checksum, path, events, cancel, false)
+}
+
+pub fn download_to(
+    id: &str,
+    mime: &str,
+    checksum: Option<&str>,
+    path: &Path,
+    events: &Sender<Event>,
+    cancel: &gio::Cancellable,
+    text_preview: bool,
+) -> JobResult<()> {
     ensure_active(cancel)?;
     if let Some(digest) = checksum {
         if let Some(bytes) = crate::content_cache::get(id, digest) {
-            std::fs::write(path, &*bytes)?;
-            progress(events, bytes.len() as u64, Instant::now());
+            let len = if text_preview { bytes.len().min(TEXT_LIMIT + 1) } else { bytes.len() };
+            std::fs::write(path, &bytes[..len])?;
+            progress(events, len as u64, Instant::now());
             return Ok(());
         }
     }
     let start = Instant::now();
-    let session = DownloadSession::new()?;
+    let mut session = DownloadSession::new()?;
+    session.text_preview = text_preview;
     session.fetch(
         id,
         mime,
+        checksum,
         path,
         &mut |bytes| progress(events, bytes, start),
         cancel,
     )?;
     if let Some(digest) = checksum {
-        crate::content_cache::remember(id, digest, path);
+        if !text_preview || path.metadata()?.len() <= TEXT_LIMIT as u64 {
+            crate::content_cache::remember(id, digest, path);
+        }
     }
     Ok(())
 }
@@ -1570,8 +1751,35 @@ fn system_file_identity(uri: &str) -> Option<(&str, &str)> {
     Some((account, id))
 }
 
+fn wait_for_retry(cancel: &gio::Cancellable, attempt: u32) -> JobResult<()> {
+    for _ in 0..(2 << attempt) {
+        ensure_active(cancel)?;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    ensure_active(cancel)
+}
+
+fn verify_resumed_file(path: &Path, digest: &str, cancel: &gio::Cancellable) -> JobResult<()> {
+    let mut file = File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        ensure_active(cancel)?;
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    if !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(digest) {
+        return Err("续传文件校验失败，请重新下载".into());
+    }
+    Ok(())
+}
+
 pub(crate) struct DownloadSession {
-    limit: parallel::Limit,
+    text_preview: bool,
+    limit: &'static parallel::Limit,
     client: reqwest::Client,
     runtime: &'static tokio::runtime::Runtime,
     system: bool,
@@ -1580,7 +1788,8 @@ pub(crate) struct DownloadSession {
 impl DownloadSession {
     pub fn new() -> JobResult<Self> {
         Ok(Self {
-            limit: parallel::Limit::with_initial(12),
+            text_preview: false,
+            limit: &parallel::DOWNLOADS,
             client: shared_async_http()?,
             runtime: shared_runtime()?,
             system: uses_system_account(),
@@ -1593,21 +1802,7 @@ impl DownloadSession {
         cancel: &gio::Cancellable,
         work: impl std::future::Future<Output = JobResult<T>>,
     ) -> JobResult<T> {
-        let (send, signal) = tokio::sync::oneshot::channel();
-        let handler = cancel.connect_cancelled(move |_| {
-            let _ = send.send(());
-        });
-        let result = self.runtime.block_on(async {
-            tokio::select! {
-                biased;
-                _=signal=>Err("下载已取消".into()),
-                result=work=>result,
-            }
-        });
-        if let Some(handler) = handler {
-            cancel.disconnect_cancelled(handler);
-        }
-        result
+        run_cancellable(self.runtime, cancel, work)
     }
 
     fn token(&self, account: &str, uri: &str) -> JobResult<String> {
@@ -1748,9 +1943,13 @@ impl DownloadSession {
     ) -> JobResult<()> {
         let permit = self
             .limit
-            .enter(|| cancel.is_cancelled())
+            .enter_transfer(|| cancel.is_cancelled())
             .ok_or("下载已取消")?;
-        crate::system_drive::download_reporting(uri, path, report, cancel)?;
+        if self.text_preview {
+            crate::system_drive::preview_text(uri, path, cancel)?;
+        } else {
+            crate::system_drive::download_reporting(uri, path, report, cancel)?;
+        }
         permit.success(path.metadata()?.len());
         Ok(())
     }
@@ -1759,6 +1958,20 @@ impl DownloadSession {
         &self,
         uri: &str,
         mime: &str,
+        checksum: Option<&str>,
+        path: &Path,
+        report: &mut dyn FnMut(u64),
+        cancel: &gio::Cancellable,
+    ) -> JobResult<()> {
+        self.fetch_at(API, uri, mime, checksum, path, report, cancel)
+    }
+
+    fn fetch_at(
+        &self,
+        api: &str,
+        uri: &str,
+        mime: &str,
+        checksum: Option<&str>,
         path: &Path,
         report: &mut dyn FnMut(u64),
         cancel: &gio::Cancellable,
@@ -1776,118 +1989,248 @@ impl DownloadSession {
             ("", uri)
         };
         let endpoint = if mime.starts_with("application/vnd.google-apps.") {
-            format!("{API}/{id}/export?mimeType=application%2Fpdf")
+            format!("{api}/{id}/export?mimeType=application%2Fpdf")
         } else {
-            format!("{API}/{id}?alt=media")
+            format!("{api}/{id}?alt=media")
         };
         let token = match self.token(account, uri) {
             Ok(t) => t,
             Err(_) if self.system => return self.system_fetch(uri, path, report, cancel),
             Err(e) => return Err(e),
         };
+        let ordinary = !self.text_preview && !mime.starts_with("application/vnd.google-apps.");
+        let mut offset = 0u64;
+        let mut etag: Option<reqwest::header::HeaderValue> = None;
+        let mut expected = None;
         let mut attempt = 0u32;
-        let (permit, response) = loop {
+        let mut last_report = Instant::now();
+        let mut reported = 0;
+        loop {
             let permit = self
                 .limit
-                .enter(|| cancel.is_cancelled())
+                .enter_transfer(|| cancel.is_cancelled())
                 .ok_or("下载已取消")?;
-            let request = self.client.get(&endpoint).bearer_auth(&token);
+            let mut request = self.client.get(&endpoint).bearer_auth(&token);
+            if offset > 0 {
+                request = request.header("Range", format!("bytes={offset}-"));
+                if let Some(tag) = &etag {
+                    request = request.header("If-Range", tag);
+                }
+            } else if self.text_preview && !mime.starts_with("application/vnd.google-apps.") {
+                request = request.header("Range", format!("bytes=0-{TEXT_LIMIT}"));
+            }
             let result = self.cancellable(cancel, async { Ok(request.send().await?) });
             let response = match result {
                 Ok(response) => response,
                 Err(error)
                     if attempt < 3
-                        && error
-                            .downcast_ref::<reqwest::Error>()
-                            .is_some_and(|e| e.is_timeout() || e.is_connect()) =>
+                        && error.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+                            e.is_timeout() || e.is_connect() || e.is_request()
+                        }) =>
                 {
-                    permit.throttle(Duration::from_secs(1 << attempt));
+                    drop(permit);
+                    wait_for_retry(cancel, attempt)?;
                     attempt += 1;
                     continue;
                 }
                 Err(error) => return Err(error),
             };
             let status = response.status().as_u16();
-            if status != 403 && status != 429 {
-                break (permit, response);
+            if response.status().is_server_error() && attempt < 3 {
+                drop(response);
+                drop(permit);
+                wait_for_retry(cancel, attempt)?;
+                attempt += 1;
+                continue;
             }
-            let retry = response
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0);
-            let error = self.cancellable(cancel, async {
-                Ok(response
-                    .json::<serde_json::Value>()
-                    .await
-                    .unwrap_or_default())
-            })?;
-            if status == 403
-                && !error
-                    .pointer("/error/errors")
-                    .and_then(|v| v.as_array())
-                    .is_some_and(|a| {
-                        a.iter().any(|e| {
-                            matches!(
-                                e["reason"].as_str(),
-                                Some("rateLimitExceeded" | "userRateLimitExceeded")
-                            )
+            if status == 403 || status == 429 {
+                let retry = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let error = self.cancellable(cancel, async {
+                    Ok(response
+                        .json::<serde_json::Value>()
+                        .await
+                        .unwrap_or_default())
+                })?;
+                if status == 403
+                    && !error
+                        .pointer("/error/errors")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| {
+                            a.iter().any(|e| {
+                                matches!(
+                                    e["reason"].as_str(),
+                                    Some("rateLimitExceeded" | "userRateLimitExceeded")
+                                )
+                            })
                         })
-                    })
+                {
+                    if self.system && !path.exists() {
+                        drop(permit);
+                        return self.system_fetch(uri, path, report, cancel);
+                    }
+                    return Err(format!(
+                        "Google 403: {}",
+                        error
+                            .pointer("/error/message")
+                            .and_then(|m| m.as_str())
+                            .unwrap_or("下载失败")
+                    )
+                    .into());
+                }
+                if attempt >= 3 || retry > 60 {
+                    return Err(format!("Google {status}：下载请求受到限流，请稍后重试").into());
+                }
+                permit.throttle(Duration::from_secs(retry.max(1 << attempt)));
+                attempt += 1;
+                continue;
+            }
+            if self.text_preview
+                && response.status().as_u16() == 416
+                && response
+                    .headers()
+                    .get("content-range")
+                    .is_some_and(|v| v == "bytes */0")
             {
-                if self.system {
-                    drop(permit);
-                    return self.system_fetch(uri, path, report, cancel);
-                }
-                return Err(format!(
-                    "Google 403: {}",
-                    error
-                        .pointer("/error/message")
-                        .and_then(|m| m.as_str())
-                        .unwrap_or("下载失败")
-                )
-                .into());
+                File::create(path)?;
+                return Ok(());
             }
-            if attempt >= 3 || retry > 60 {
-                return Err(format!("Google {status}：下载请求受到限流，请稍后重试").into());
+            if response.status().as_u16() == 401 {
+                self.grants.lock().unwrap().remove(account);
             }
-            permit.throttle(Duration::from_secs(retry.max(1 << attempt)));
-            attempt += 1;
-        };
-        if response.status().as_u16() == 401 {
-            self.grants.lock().unwrap().remove(account);
-        }
-        if self.system && !response.status().is_success() {
-            drop(permit);
-            return self.system_fetch(uri, path, report, cancel);
-        }
-        self.cancellable(cancel, async {
+            if self.system && !path.exists() && !response.status().is_success() {
+                drop(permit);
+                return self.system_fetch(uri, path, report, cancel);
+            }
             let mut input = response.error_for_status()?;
-            let mut out = std::io::BufWriter::new(File::create(path)?);
-            let mut last = Instant::now();
-            let mut total = 0;
-            while let Some(chunk) = input.chunk().await? {
-                ensure_active(cancel)?;
-                out.write_all(&chunk)?;
-                total += chunk.len() as u64;
-                if last.elapsed() >= Duration::from_millis(300) {
-                    report(total);
-                    last = Instant::now();
+            if !matches!(input.status().as_u16(), 200 | 206) {
+                return Err(format!("无效的下载响应：{}", input.status()).into());
+            }
+            let tag = input
+                .headers()
+                .get("etag")
+                .filter(|v| {
+                    let bytes = v.as_bytes();
+                    bytes.len() >= 2 && bytes.starts_with(b"\"") && bytes.ends_with(b"\"")
+                })
+                .cloned();
+            let partial = input.status().as_u16() == 206 && !self.text_preview;
+            let file = if partial {
+                let range = input
+                    .headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or("续传缺少内容范围")?;
+                let size = range
+                    .rsplit_once('/')
+                    .and_then(|(_, n)| n.parse::<u64>().ok())
+                    .ok_or("续传文件大小无效")?;
+                if offset == 0
+                    || size <= offset
+                    || expected.is_some_and(|n| n != size)
+                    || range != format!("bytes {offset}-{}/{size}", size - 1)
+                    || input.content_length().is_some_and(|n| n != size - offset)
+                    || etag.is_some() && tag != etag
+                {
+                    return Err("续传范围或文件版本不匹配，请重新下载".into());
+                }
+                expected = Some(size);
+                let file = fs::OpenOptions::new().append(true).open(path)?;
+                if file.metadata()?.len() != offset {
+                    return Err("本地临时文件大小发生变化".into());
+                }
+                file
+            } else {
+                // A full response (including If-Range mismatch) replaces the partial file.
+                offset = 0;
+                expected = input.content_length();
+                etag = tag;
+                File::create(path)?
+            };
+            let mut out = std::io::BufWriter::new(file);
+            let start = offset;
+            let complete = self.cancellable(cancel, async {
+                loop {
+                    let chunk = match input.chunk().await {
+                        Ok(Some(chunk)) => chunk,
+                        Ok(None) => return Ok(true),
+                        Err(_) if ordinary && attempt < 3 => return Ok(false),
+                        Err(e) => return Err(e.into()),
+                    };
+                    ensure_active(cancel)?;
+                    let n = if self.text_preview {
+                        chunk.len().min(TEXT_LIMIT + 1 - offset as usize)
+                    } else {
+                        chunk.len()
+                    };
+                    out.write_all(&chunk[..n])?;
+                    offset += n as u64;
+                    if self.text_preview && offset == (TEXT_LIMIT + 1) as u64 {
+                        return Ok(true);
+                    }
+                    if offset > reported && last_report.elapsed() >= Duration::from_millis(300) {
+                        report(offset);
+                        reported = offset;
+                        last_report = Instant::now();
+                    }
+                }
+            })?;
+            out.flush()?;
+            drop(out);
+            drop(input);
+            if !complete {
+                drop(permit);
+                if (etag.is_none() && checksum.is_none()) || expected == Some(offset) {
+                    offset = 0;
+                }
+                wait_for_retry(cancel, attempt)?;
+                attempt += 1;
+                continue;
+            }
+            if !self.text_preview && expected.is_some_and(|len| len != offset) {
+                return Err("下载文件长度与服务器声明不一致".into());
+            }
+            permit.success(offset - start);
+            drop(permit);
+            if partial {
+                if let Some(digest) = checksum {
+                    verify_resumed_file(path, digest, cancel)?;
                 }
             }
-            out.flush()?;
-            report(total);
-            permit.success(total);
-            Ok(())
-        })?;
-        Ok(())
+            report(offset);
+            return Ok(());
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancel_interrupts_directory_response_body() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://{}/files", server.local_addr().unwrap());
+        let cancel = gio::Cancellable::new();
+        let other = cancel.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            BufReader::new(&stream).read_line(&mut String::new()).unwrap();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{{").unwrap();
+            other.cancel();
+            rx.recv_timeout(Duration::from_secs(2)).is_ok()
+        });
+        let client = Client::builder().no_proxy().build().unwrap();
+        let result = list_at_with_cancel(&client, "token", &api, "folder", Some(&cancel));
+        let _ = tx.send(());
+        assert!(worker.join().unwrap(), "request waited for the server after cancellation");
+        assert!(result.err().unwrap().to_string().contains("取消"));
+    }
+
     #[test]
     fn cancel_interrupts_a_pending_download_request() {
         let session = DownloadSession::new().unwrap();
@@ -2006,6 +2349,15 @@ mod tests {
     }
     #[test]
     fn listing_uses_token_and_paginates_by_id() {
+        check_listing(None);
+    }
+
+    #[test]
+    fn cancellable_listing_paginates_by_id() {
+        check_listing(Some(&gio::Cancellable::new()));
+    }
+
+    fn check_listing(cancel: Option<&gio::Cancellable>) {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/files", server.local_addr().unwrap());
         let worker = std::thread::spawn(move || {
@@ -2039,11 +2391,12 @@ mod tests {
                 .unwrap();
             }
         });
-        let files = list_at(
+        let files = list_at_with_cancel(
             &Client::builder().no_proxy().build().unwrap(),
             "fixture",
             &url,
             "root",
+            cancel,
         )
         .unwrap();
         worker.join().unwrap();
@@ -2061,6 +2414,221 @@ mod tests {
         assert!(!throttler.should_emit(t0 + Duration::from_millis(99), false));
         assert!(throttler.should_emit(t0 + Duration::from_millis(100), false));
         assert!(throttler.should_emit(t0 + Duration::from_millis(110), true));
+    }
+
+    #[test]
+    fn downloads_share_admission_across_sessions() {
+        let first = DownloadSession::new().unwrap();
+        let second = DownloadSession::new().unwrap();
+        assert!(std::ptr::eq(first.limit, second.limit));
+    }
+
+    type DownloadResult = (Result<(), String>, String, Vec<u8>, Vec<u64>);
+
+    fn interrupted_download(second: &str, tag: bool, checksum: Option<&str>) -> DownloadResult {
+        download_with_prefix(b"abc", second, tag, checksum)
+    }
+
+    fn download_with_prefix(
+        prefix: &[u8],
+        second: &str,
+        tag: bool,
+        checksum: Option<&str>,
+    ) -> DownloadResult {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let api = format!("http://{addr}/files");
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                let mut headers = String::new();
+                for i in 0..2 {
+                    let (mut stream, _) = server.accept().unwrap();
+                    let mut reader = BufReader::new(&stream);
+                    headers.clear();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap() == 0 {
+                            return headers;
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                        headers.push_str(&line.to_ascii_lowercase());
+                    }
+                    if i == 0 {
+                        let etag = if tag { "ETag: \"v1\"\r\n" } else { "" };
+                        write!(stream, "HTTP/1.1 200 OK\r\n{etag}Content-Length: {}\r\nConnection: close\r\n\r\n", prefix.len() + 5).unwrap();
+                        stream.write_all(prefix).unwrap();
+                    } else {
+                        write!(stream, "HTTP/1.1 {second}").unwrap();
+                    }
+                }
+                headers
+            });
+            let mut session = DownloadSession::new().unwrap();
+            session.system = false;
+            session.client = reqwest::Client::builder().no_proxy().build().unwrap();
+            session.grants.lock().unwrap().insert(
+                String::new(),
+                ("fixture".into(), Instant::now() + Duration::from_secs(60)),
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("partial");
+            let mut progress = Vec::new();
+            let result = session
+                .fetch_at(
+                    &api,
+                    "file",
+                    "application/octet-stream",
+                    checksum,
+                    &path,
+                    &mut |n| progress.push(n),
+                    &gio::Cancellable::new(),
+                )
+                .map_err(|e| e.to_string());
+            let _ = std::net::TcpStream::connect(addr);
+            (
+                result,
+                worker.join().unwrap(),
+                fs::read(path).unwrap_or_default(),
+                progress,
+            )
+        })
+    }
+
+    #[test]
+    fn large_download_requests_only_the_missing_tail() {
+        let prefix = vec![b'x'; 8 * 1024 * 1024 + 1];
+        let (result, headers, bytes, _) = download_with_prefix(
+            &prefix, "206 Partial Content\r\nContent-Range: bytes 8388609-8388613/8388614\r\nETag: \"v1\"\r\nContent-Length: 5\r\n\r\n12345", true, None);
+        result.unwrap();
+        assert!(headers.contains("range: bytes=8388609-"));
+        assert_eq!(&bytes[..prefix.len()], &prefix);
+        assert_eq!(&bytes[prefix.len()..], b"12345");
+    }
+
+    #[test]
+    fn download_resumes_from_flushed_bytes() {
+        let (result, headers, bytes, progress) = interrupted_download(
+            "206 Partial Content\r\nContent-Range: bytes 3-7/8\r\nETag: \"v1\"\r\nContent-Length: 5\r\n\r\ndefgh", true, None);
+        result.unwrap();
+        assert!(headers.contains("range: bytes=3-"));
+        assert!(headers.contains("if-range: \"v1\""));
+        assert_eq!(bytes, b"abcdefgh");
+        assert_eq!(progress.last(), Some(&8));
+        assert!(progress.windows(2).all(|p| p[0] <= p[1]));
+    }
+
+    #[test]
+    fn download_replaces_partial_if_server_ignores_range() {
+        let (result, _, bytes, _) = interrupted_download(
+            "200 OK\r\nContent-Length: 8\r\nETag: \"v2\"\r\n\r\n12345678",
+            true,
+            None,
+        );
+        result.unwrap();
+        assert_eq!(bytes, b"12345678");
+    }
+
+    #[test]
+    fn download_rejects_wrong_range_or_changed_version() {
+        for (range, tag) in [("2-7/8", "v1"), ("3-7/9", "v1"), ("3-7/8", "v2")] {
+            let (result, headers, _, _) = interrupted_download(
+                &format!("206 Partial Content\r\nContent-Range: bytes {range}\r\nETag: \"{tag}\"\r\nContent-Length: 5\r\n\r\ndefgh"), true, None);
+            assert!(headers.contains("range: bytes=3-"));
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn download_restarts_without_version_evidence() {
+        let (result, headers, bytes, _) =
+            interrupted_download("200 OK\r\nContent-Length: 8\r\n\r\n12345678", false, None);
+        result.unwrap();
+        assert!(!headers.contains("range:"));
+        assert_eq!(bytes, b"12345678");
+    }
+
+    #[test]
+    fn download_validates_sha256_when_no_etag_is_available() {
+        let digest = format!("{:x}", Sha256::digest(b"abcdefgh"));
+        for tail in ["defgh", "WRONG"] {
+            let (result, headers, _, _) = interrupted_download(
+                &format!("206 Partial Content\r\nContent-Range: bytes 3-7/8\r\nContent-Length: 5\r\n\r\n{tail}"),
+                false, Some(&digest));
+            assert!(headers.contains("range: bytes=3-"));
+            assert!(!headers.contains("if-range:"));
+            assert_eq!(result.is_ok(), tail == "defgh");
+        }
+    }
+
+    #[test]
+    fn download_does_not_accept_no_content_as_completed_file() {
+        let (result, _, _, _) = interrupted_download("204 No Content\r\n\r\n", true, None);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn text_preview_limits_http_even_when_range_is_ignored() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://{}/files", server.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let headers: Vec<_> = BufReader::new(&stream)
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .collect();
+            assert!(headers
+                .iter()
+                .any(|line| line.eq_ignore_ascii_case("Range: bytes=0-1048576")));
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: 50000000\r\n\r\n"
+            )
+            .unwrap();
+            stream.write_all(&vec![b'x'; TEXT_LIMIT + 1]).unwrap();
+            // Close with an incomplete body. A full download would fail here.
+        });
+        let mut session = DownloadSession::new().unwrap();
+        session.system = false;
+        session.text_preview = true;
+        session.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        session.grants.lock().unwrap().insert(
+            String::new(),
+            ("test".into(), Instant::now() + Duration::from_secs(60)),
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("text");
+        session
+            .fetch_at(
+                &api,
+                "log",
+                "text/plain",
+                None,
+                &path,
+                &mut |_| {},
+                &gio::Cancellable::new(),
+            )
+            .unwrap();
+        worker.join().unwrap();
+        assert_eq!(path.metadata().unwrap().len(), (TEXT_LIMIT + 1) as u64);
+    }
+
+    #[test]
+    fn text_preview_bounds_cached_bytes_without_truncating_downloads() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("data");
+        let bytes = vec![b'a'; TEXT_LIMIT + 4096];
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        fs::write(&path, &bytes).unwrap();
+        crate::content_cache::remember("large-log", &digest, &path);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let cancel = gio::Cancellable::new();
+        for (preview, expected) in [(true, TEXT_LIMIT + 1), (false, bytes.len())] {
+            download_to("large-log", "text/plain", Some(&digest), &path, &tx, &cancel, preview).unwrap();
+            assert_eq!(path.metadata().unwrap().len(), expected as u64);
+        }
     }
 
     #[test]
@@ -2088,6 +2656,57 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(&dst).unwrap(), b"cached-preview-body");
+    }
+
+    fn folder_copy_requests(
+        items: Vec<(String, String, bool)>,
+        replies: &[&str],
+    ) -> (JobResult<()>, Vec<String>) {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://{}/files", server.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let client = Client::builder().no_proxy().build().unwrap();
+            copy_items_at(&client, &api, "tok", items, "C").map_err(|e| e.to_string())
+        });
+        let mut requests = Vec::new();
+        for body in replies {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            requests.push(line);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        }
+        drop(server);
+        (worker.join().unwrap().map_err(Into::into), requests)
+    }
+
+    #[test]
+    fn copy_rejects_descendant_before_writing() {
+        let (result, requests) = folder_copy_requests(
+            vec![("file".into(), "file".into(), false), ("A".into(), "folder".into(), true)],
+            &[r#"{"parents":["B"]}"#, r#"{"parents":["A"]}"#],
+        );
+        assert!(requests[0].starts_with("GET /files/C?"));
+        assert!(requests[1].starts_with("GET /files/B?"));
+        assert!(result.unwrap_err().to_string().contains("子目录"));
+    }
+
+    #[test]
+    fn copy_allows_unrelated_folder() {
+        let (result, requests) = folder_copy_requests(
+            vec![("A".into(), "folder".into(), true)],
+            &[r#"{"parents":["root"]}"#, r#"{"id":"new"}"#, r#"{"files":[]}"#],
+        );
+        result.unwrap();
+        assert!(requests[0].starts_with("GET /files/C?"));
+        assert!(requests[1].starts_with("POST /files "));
+        assert!(requests[2].starts_with("GET /files?q=%27A%27"));
     }
 
     #[test]
@@ -2213,6 +2832,161 @@ mod publisher_login_tests {
 #[cfg(test)]
 mod upload_count_tests {
     use super::*;
+    fn upload_script(
+        source: &[u8],
+        replies: &[&str],
+    ) -> (Result<(), String>, Vec<(String, Vec<u8>)>, (u64, usize)) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::scope(|scope| {
+            let server = scope.spawn(move || {
+                let mut log = Vec::new();
+                for reply in replies {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    let mut reader = BufReader::new(&socket);
+                    let mut range = String::new();
+                    let mut length = 0;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap() == 0 {
+                            return log;
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                        let line = line.to_ascii_lowercase();
+                        if let Some(v) = line.strip_prefix("content-range:") {
+                            range = v.trim().to_owned();
+                        }
+                        if let Some(v) = line.strip_prefix("content-length:") {
+                            length = v.trim().parse().unwrap();
+                        }
+                    }
+                    let mut data = vec![0; length];
+                    reader.read_exact(&mut data).unwrap();
+                    log.push((range, data));
+                    if !reply.is_empty() {
+                        write!(
+                            socket,
+                            "HTTP/1.1 {reply}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .unwrap();
+                    }
+                }
+                log
+            });
+            let client = Client::builder().no_proxy().build().unwrap();
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let batch = UploadBatch {
+                client: &client,
+                token: "fixture",
+                events: &tx,
+                start: Instant::now(),
+                counts: Mutex::default(),
+                throttler: Mutex::new(ProgressThrottler::new(Duration::ZERO)),
+                total: 1,
+                cancel: &gio::Cancellable::new(),
+                limit: &parallel::UPLOADS,
+                stopped: AtomicBool::new(false),
+            };
+            let temp = tempfile::NamedTempFile::new().unwrap();
+            fs::write(temp.path(), source).unwrap();
+            let url = Url::parse(&format!("http://{addr}/session")).unwrap();
+            let result = batch
+                .upload_chunks(
+                    &mut File::open(temp.path()).unwrap(),
+                    source.len() as u64,
+                    &url,
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            // Wake accept if the client rejected a response early.
+            let _ = std::net::TcpStream::connect(addr);
+            (
+                result,
+                server.join().unwrap(),
+                batch.counts.into_inner().unwrap(),
+            )
+        })
+    }
+
+    #[test]
+    fn upload_resumes_only_unconfirmed_bytes_after_disconnect() {
+        let (result, log, counts) = upload_script(
+            b"abcdefgh",
+            &[
+                "",
+                "308 Resume Incomplete\r\nRange: bytes=0-2",
+                "201 Created",
+            ],
+        );
+        result.unwrap();
+        assert_eq!(
+            log,
+            [
+                ("bytes 0-7/8".into(), b"abcdefgh".to_vec()),
+                ("bytes */8".into(), vec![]),
+                ("bytes 3-7/8".into(), b"defgh".to_vec()),
+            ]
+        );
+        assert_eq!(counts, (8, 1));
+    }
+
+    #[test]
+    fn upload_checks_final_status_after_server_failure() {
+        let (result, log, counts) = upload_script(b"abcdefgh", &["503 Unavailable", "200 OK"]);
+        result.unwrap();
+        assert_eq!(log[1], ("bytes */8".into(), vec![]));
+        assert_eq!(counts, (8, 1));
+    }
+
+    #[test]
+    fn upload_recovers_across_chunk_boundary() {
+        let mut data = vec![b'a'; 8 * 1024 * 1024];
+        data.extend_from_slice(b"1234567");
+        let (result, log, counts) = upload_script(
+            &data,
+            &[
+                "308 Resume Incomplete\r\nRange: bytes=0-8388607",
+                "503 Unavailable",
+                "308 Resume Incomplete\r\nRange: bytes=0-8388609",
+                "200 OK",
+            ],
+        );
+        result.unwrap();
+        assert_eq!(log[0].1.len(), 8 * 1024 * 1024);
+        assert_eq!(log[1].1, b"1234567");
+        assert_eq!(log[2], ("bytes */8388615".into(), vec![]));
+        assert_eq!(
+            log[3],
+            ("bytes 8388610-8388614/8388615".into(), b"34567".to_vec())
+        );
+        assert_eq!(counts, (data.len() as u64, 1));
+    }
+
+    #[test]
+    fn upload_stops_on_expired_session() {
+        let (result, log, counts) = upload_script(b"abcdefgh", &["404 Not Found"]);
+        assert!(result.unwrap_err().contains("已失效"));
+        assert_eq!(log.len(), 1);
+        assert_eq!(counts, (0, 0));
+    }
+
+    #[test]
+    fn upload_handles_partial_ack_and_rejects_impossible_range() {
+        let (result, log, counts) = upload_script(
+            b"abcdefgh",
+            &["308 Resume Incomplete\r\nRange: bytes=0-3", "200 OK"],
+        );
+        result.unwrap();
+        assert_eq!(log[1], ("bytes 4-7/8".into(), b"efgh".to_vec()));
+        assert_eq!(counts, (8, 1));
+        let (result, _, counts) =
+            upload_script(b"abcdefgh", &["308 Resume Incomplete\r\nRange: bytes=0-99"]);
+        assert!(result.is_err());
+        assert_eq!(counts, (0, 0));
+    }
+
     #[test]
     fn parallel_completions_keep_one_ordered_file_and_byte_count() {
         let client = Client::new();
@@ -2226,7 +3000,7 @@ mod upload_count_tests {
             throttler: Mutex::new(ProgressThrottler::new(Duration::from_millis(100))),
             total: 48,
             cancel: &gio::Cancellable::new(),
-            limit: parallel::Limit::new(),
+            limit: &parallel::UPLOADS,
             stopped: AtomicBool::new(false),
         };
         rayon::ThreadPoolBuilder::new()

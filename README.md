@@ -92,6 +92,15 @@ sequenceDiagram
 - **Full Trash Management**: Displays `trashedTime`, supports Restore, Delete Forever, and Empty Trash with automatic storage quota refresh.
 - **Adaptive UI**: Resizable sidebar (`GtkPaned`), folder-first sorting, tabular numerals, hover row redraw optimization, and GTK light/dark theme compatibility.
 
+## Folder sync (同步盘)
+
+Open a Drive subfolder, click **同步盘** in the sidebar, choose a dedicated local directory and confirm the account and both paths. One folder pair is supported. The app checks that pair on startup and every 60 seconds while running, deferring checks during other transfers. Use the same sidebar button to check now, pause, resume, review conflicts or unlink. Unlinking leaves both copies intact.
+
+- New ordinary files and directories are copied in either direction. An edit propagates only when the other copy still matches the last common version.
+- A one-sided deletion, conflicting edits, duplicate Drive names or a replaced Drive ID require manual review. Renames may appear as a new path and a missing old path. Resolve conflicts by making both copies identical or removing both intentionally.
+- Hidden names, editor backups ending in `~`, symlinks, special files, other filesystems, Google-native documents and remote files without a SHA-256 checksum are skipped.
+- The account, folder identifiers, local path and last common versions are stored in `$XDG_CONFIG_HOME/drive-workspace/sync.json` (normally `~/.config/drive-workspace/sync.json`). This file contains no OAuth token. Uploads stage a private snapshot, so the temporary filesystem needs space for the largest changed file.
+
 ## Keyboard Shortcuts
 
 | Shortcut | Action |

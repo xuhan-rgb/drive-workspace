@@ -5,9 +5,11 @@ use gtk::{
     Stack, TreeView, TreeViewColumn,
 };
 mod content_cache;
+mod dir_cache;
 mod drive;
 mod parallel;
 mod system_drive;
+mod sync_ui;
 use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::io;
@@ -22,6 +24,20 @@ type JobResult<T> = Result<T, Box<dyn Error>>;
 
 const APP_NAME: &str = "Drive Workspace";
 type Folder = Vec<(String, String)>;
+fn row_batch(start: usize, total: usize) -> std::ops::Range<usize> {
+    start..(start + 128).min(total)
+}
+
+fn can_append_rows(
+    old: &[Entry],
+    new: &[Entry],
+    cursor: usize,
+    old_query: &str,
+    query: &str,
+) -> bool {
+    !old.is_empty() && cursor == old.len() && old_query == query && new.starts_with(old)
+}
+
 fn parent_id(folder: &Folder) -> &str {
     folder.last().map(|f| f.0.as_str()).unwrap_or("root")
 }
@@ -35,6 +51,7 @@ const ICON: u32 = 6;
 const RAW_SIZE: u32 = 7;
 const MODIFIED: u32 = 8;
 const RAW_MODIFIED: u32 = 9;
+const CHECKSUM: u32 = 10;
 const DRIVE_WEB: &str = "https://drive.google.com/drive/my-drive";
 
 fn displayed_error(message: &str) -> &str {
@@ -51,7 +68,7 @@ fn is_quota_error(message: &str) -> bool {
         || message.contains("defaultperminuteperproject")
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Entry {
     #[serde(default)]
     checksum: Option<String>,
@@ -256,12 +273,16 @@ struct TransferItem {
     id: u64,
     kind: TransferKind,
     title: String,
+    is_dir: bool,
+    size_text: String,
     detail: String,
+    finished_date: Option<String>,
     fraction: f64,
     pulsing: bool,
     status: TransferStatus,
     local_path: Option<PathBuf>,
     cancel: Option<gio::Cancellable>,
+    row: Option<gtk::Box>,
     row_bar: Option<gtk::ProgressBar>,
     row_detail: Option<Label>,
 }
@@ -358,6 +379,7 @@ fn read_system_clipboard_files() -> Vec<PathBuf> {
 }
 
 struct Ui {
+    sync: sync_ui::Control,
     window: ApplicationWindow,
     header: HeaderBar,
     sidebar: gtk::Box,
@@ -402,6 +424,9 @@ struct Ui {
     transfer_tab: Cell<TransferTab>,
     transfer_tab_btns: Vec<(TransferTab, Button, Label)>,
     transfer_list_box: gtk::Box,
+    transfer_section: Label,
+    transfer_count: Label,
+    transfer_empty: Label,
     transfer_clear_btn: Button,
     transfers: RefCell<Vec<TransferItem>>,
     transfer_seq: Cell<u64>,
@@ -422,7 +447,10 @@ struct Ui {
     status: Label,
     folder: RefCell<Folder>,
     current_entries: RefCell<Vec<Entry>>,
-    dir_cache: RefCell<std::collections::HashMap<String, (std::time::Instant, Vec<Entry>)>>,
+    model_generation: Cell<u64>,
+    model_cursor: Cell<usize>,
+    model_query: RefCell<String>,
+    dir_cache: RefCell<dir_cache::DirCache>,
     cached_accounts: RefCell<Option<Result<Vec<String>, ()>>>,
     item_count: Cell<usize>,
     busy: Cell<bool>,
@@ -636,50 +664,69 @@ impl Ui {
         self.header.set_subtitle(Some("传输列表"));
         self.trash_banner.hide();
         self.content_stack.set_visible_child_name("transfers");
-        self.rebuild_transfer_list();
+        self.sync_transfer_list();
         self.update_transfer_badges();
     }
 
-    fn rebuild_transfer_list(self: &Rc<Self>) {
-        for child in self.transfer_list_box.children() {
-            self.transfer_list_box.remove(&child);
-        }
+    fn sync_transfer_list(self: &Rc<Self>) {
         let tab = self.transfer_tab.get();
         let mut items = self.transfers.borrow_mut();
+        self.transfer_section.set_text(match tab {
+            TransferTab::Uploading => "正在上传",
+            TransferTab::Downloading => "正在下载",
+            TransferTab::Finished => "传输完成",
+        });
+        // Remove obsolete rows before inserting at their final positions.
         for item in items.iter_mut() {
-            item.row_bar = None;
-            item.row_detail = None;
+            if !transfer_matches_tab(item, tab) {
+                if let Some(row) = item.row.take() {
+                    self.transfer_list_box.remove(&row);
+                    item.row_bar = None;
+                    item.row_detail = None;
+                }
+            }
         }
-        let mut shown = 0usize;
+        let mut shown = 0;
         for item in items.iter_mut().rev() {
             if !transfer_matches_tab(item, tab) {
                 continue;
             }
             shown += 1;
-            let card = gtk::Box::new(Orientation::Horizontal, 12);
-            card.style_context().add_class("dw-transfer-row");
+            if item.row.is_some() {
+                continue;
+            }
+            let row = gtk::Box::new(Orientation::Horizontal, 12);
+            row.style_context().add_class("dw-transfer-row");
 
-            let icon_name = match (item.status, item.kind) {
-                (TransferStatus::Completed, _) => "emblem-ok-symbolic",
-                (TransferStatus::Failed, _) => "dialog-warning-symbolic",
-                (TransferStatus::Cancelled, _) => "process-stop-symbolic",
-                (TransferStatus::Running, TransferKind::Upload) => "document-send-symbolic",
-                (TransferStatus::Running, TransferKind::Download) => "folder-download-symbolic",
+            // Col 1: Icon + File Name
+            let name_col = gtk::Box::new(Orientation::Horizontal, 10);
+            let (key, svg, fallback) = if item.is_dir {
+                ("folder", FOLDER_ICON_SVG, "folder-symbolic")
+            } else {
+                ("generic", GENERIC_FILE_ICON_SVG, "text-x-generic-symbolic")
             };
-            let icon = gtk::Image::from_icon_name(Some(icon_name), gtk::IconSize::LargeToolbar);
-            card.pack_start(&icon, false, false, 0);
-
-            let body = gtk::Box::new(Orientation::Vertical, 4);
+            let icon = cached_svg_icon(key, svg)
+                .map(|pb| gtk::Image::from_pixbuf(Some(&pb)))
+                .unwrap_or_else(|| gtk::Image::from_icon_name(Some(fallback), gtk::IconSize::Menu));
             let title_lbl = Label::new(Some(&item.title));
             title_lbl.style_context().add_class("dw-transfer-title");
             title_lbl.set_xalign(0.0);
             title_lbl.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-            let detail_lbl = Label::new(Some(&item.detail));
-            detail_lbl.style_context().add_class("dw-transfer-detail");
-            detail_lbl.set_xalign(0.0);
-            detail_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            body.pack_start(&title_lbl, false, false, 0);
+            name_col.pack_start(&icon, false, false, 0);
+            name_col.pack_start(&title_lbl, true, true, 0);
+            row.pack_start(&name_col, true, true, 0);
 
+            // Col 2: Size
+            let size_lbl = Label::new(Some(&item.size_text));
+            size_lbl.style_context().add_class("dw-transfer-detail");
+            size_lbl.set_xalign(0.0);
+            size_lbl.set_size_request(96, -1);
+            row.pack_start(&size_lbl, false, false, 0);
+
+            // Col 3: Status / Progress + Date
+            let status_col = gtk::Box::new(Orientation::Vertical, 4);
+            status_col.set_valign(gtk::Align::Center);
+            status_col.set_size_request(230, -1);
             if item.status == TransferStatus::Running {
                 let bar = gtk::ProgressBar::new();
                 bar.style_context().add_class("dw-transfer-bar");
@@ -689,18 +736,64 @@ impl Ui {
                 } else {
                     bar.set_fraction(item.fraction.clamp(0.0, 1.0));
                 }
-                body.pack_start(&bar, false, false, 0);
+                let detail_lbl = Label::new(Some(&item.detail));
+                detail_lbl.style_context().add_class("dw-transfer-detail");
+                detail_lbl.set_xalign(0.0);
+                detail_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                status_col.pack_start(&bar, false, false, 0);
+                status_col.pack_start(&detail_lbl, false, false, 0);
                 item.row_bar = Some(bar);
+                item.row_detail = Some(detail_lbl);
+            } else {
+                let st_line = gtk::Box::new(Orientation::Horizontal, 6);
+                let st_icon_name = match (item.status, item.kind) {
+                    (TransferStatus::Completed, TransferKind::Download) => "go-down-symbolic",
+                    (TransferStatus::Completed, TransferKind::Upload) => "go-up-symbolic",
+                    (TransferStatus::Cancelled, _) => "process-stop-symbolic",
+                    _ => "dialog-warning-symbolic",
+                };
+                let st_icon = gtk::Image::from_icon_name(Some(st_icon_name), gtk::IconSize::Menu);
+                st_icon.style_context().add_class(match item.status {
+                    TransferStatus::Completed => "dw-transfer-ok-icon",
+                    TransferStatus::Failed => "dw-transfer-err-icon",
+                    _ => "dw-menu-icon",
+                });
+                let st_text = match (item.status, item.kind) {
+                    (TransferStatus::Completed, TransferKind::Download) => "下载完成",
+                    (TransferStatus::Completed, TransferKind::Upload) => "上传完成",
+                    (TransferStatus::Cancelled, _) => "已取消",
+                    _ => item.detail.as_str(),
+                };
+                let st_lbl = Label::new(Some(st_text));
+                st_lbl.style_context().add_class("dw-transfer-detail");
+                st_lbl.set_xalign(0.0);
+                st_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                st_line.pack_start(&st_icon, false, false, 0);
+                st_line.pack_start(&st_lbl, false, false, 0);
+                if let Some(date) = &item.finished_date {
+                    let date_lbl = Label::new(Some(date));
+                    date_lbl.style_context().add_class("dw-transfer-detail");
+                    date_lbl.set_margin_start(10);
+                    st_line.pack_start(&date_lbl, false, false, 0);
+                }
+                status_col.pack_start(&st_line, false, false, 0);
+                item.row_detail = Some(st_lbl);
             }
-            body.pack_start(&detail_lbl, false, false, 0);
-            item.row_detail = Some(detail_lbl);
-            card.pack_start(&body, true, true, 0);
+            row.pack_start(&status_col, false, false, 0);
 
+            // Col 4: Operations
+            let ops_col = gtk::Box::new(Orientation::Horizontal, 4);
+            ops_col.set_size_request(84, -1);
+            ops_col.set_valign(gtk::Align::Center);
             let task_id = item.id;
             if item.status == TransferStatus::Running {
                 if let Some(cancel) = item.cancel.clone() {
-                    let cancel_btn =
-                        icon_button("process-stop-symbolic", Some("取消"), "取消此传输任务");
+                    let cancel_btn = Button::from_icon_name(
+                        Some("process-stop-symbolic"),
+                        gtk::IconSize::Menu,
+                    );
+                    cancel_btn.set_relief(gtk::ReliefStyle::None);
+                    cancel_btn.set_tooltip_text(Some("取消此传输任务"));
                     cancel_btn.connect_clicked(glib::clone!(@weak self as ui => move |btn| {
                         cancel.cancel();
                         btn.set_sensitive(false);
@@ -711,66 +804,69 @@ impl Ui {
                             }
                         };
                     }));
-                    card.pack_end(&cancel_btn, false, false, 0);
+                    ops_col.pack_start(&cancel_btn, false, false, 0);
                 }
             } else {
-                let remove_btn =
-                    Button::from_icon_name(Some("window-close-symbolic"), gtk::IconSize::Menu);
-                remove_btn.set_relief(gtk::ReliefStyle::None);
-                remove_btn.set_tooltip_text(Some("移除记录"));
-                remove_btn.connect_clicked(glib::clone!(@weak self as ui => move |_| {
-                    ui.transfers.borrow_mut().retain(|t| t.id != task_id);
-                    ui.rebuild_transfer_list();
-                    ui.update_transfer_badges();
-                }));
-                card.pack_end(&remove_btn, false, false, 0);
-
                 if item.status == TransferStatus::Completed && item.kind == TransferKind::Download {
                     if let Some(path) = item.local_path.clone() {
-                        let open_dir = if path.is_dir() {
-                            path
-                        } else {
-                            path.parent().map(PathBuf::from).unwrap_or(path)
-                        };
-                        let open_btn = icon_button(
-                            "folder-open-symbolic",
-                            Some("打开位置"),
-                            "在文件管理器中打开所在目录",
+                        let open_btn = Button::from_icon_name(
+                            Some("edit-find-symbolic"),
+                            gtk::IconSize::Menu,
                         );
+                        open_btn.set_relief(gtk::ReliefStyle::None);
+                        open_btn.set_tooltip_text(Some("打开所在位置并选中"));
                         open_btn.connect_clicked(glib::clone!(@weak self as ui => move |_| {
-                            let uri = gio::File::for_path(&open_dir).uri();
-                            if let Err(e) = gio::AppInfo::launch_default_for_uri(
-                                &uri,
-                                gio::AppLaunchContext::NONE,
-                            ) {
-                                ui.notify(NoticeKind::Warning, &format!("无法打开目录：{e}"));
+                            if let Err(e) = reveal_in_file_manager(&path) {
+                                ui.notify(NoticeKind::Warning, &format!("无法打开所在位置：{e}"));
                             }
                         }));
-                        card.pack_end(&open_btn, false, false, 0);
+                        ops_col.pack_start(&open_btn, false, false, 0);
                     }
                 }
+                let remove_btn = Button::from_icon_name(
+                    Some("edit-clear-symbolic"),
+                    gtk::IconSize::Menu,
+                );
+                remove_btn.set_relief(gtk::ReliefStyle::None);
+                remove_btn.set_tooltip_text(Some("清除此条记录"));
+                remove_btn.connect_clicked(glib::clone!(@weak self as ui => move |_| {
+                    ui.transfers.borrow_mut().retain(|t| {
+                        if t.id != task_id {
+                            return true;
+                        }
+                        if let Some(row) = &t.row {
+                            ui.transfer_list_box.remove(row);
+                        }
+                        false
+                    });
+                    ui.sync_transfer_list();
+                    ui.update_transfer_badges();
+                }));
+                ops_col.pack_start(&remove_btn, false, false, 0);
             }
+            row.pack_start(&ops_col, false, false, 0);
 
-            self.transfer_list_box.pack_start(&card, false, false, 0);
+            self.transfer_list_box.pack_start(&row, false, false, 0);
+            self.transfer_list_box.reorder_child(&row, shown - 1);
+            row.show_all();
+            item.row = Some(row);
         }
 
-        if shown == 0 {
-            let empty = Label::new(Some(match tab {
-                TransferTab::Uploading => "暂无正在上传的任务",
-                TransferTab::Downloading => "暂无正在下载的任务",
-                TransferTab::Finished => "暂无已完成的传输记录",
-            }));
-            empty.style_context().add_class("dw-empty-desc");
-            empty.set_margin_top(48);
-            self.transfer_list_box.pack_start(&empty, false, false, 0);
-        }
-        self.transfer_list_box.show_all();
+        self.transfer_count.set_text(&format!("共 {shown} 个"));
+        self.transfer_empty.set_text(match tab {
+            TransferTab::Uploading => "暂无正在上传的任务",
+            TransferTab::Downloading => "暂无正在下载的任务",
+            TransferTab::Finished => "暂无已完成的传输记录",
+        });
+        self.transfer_empty.set_visible(shown == 0);
     }
 
     fn spawn_transfer_task(
         self: &Rc<Self>,
         kind: TransferKind,
         title: String,
+        is_dir: bool,
+        size_text: String,
         local_path: Option<PathBuf>,
         cancel: gio::Cancellable,
         action: impl FnOnce(Sender<Event>) -> JobResult<Event> + Send + 'static,
@@ -785,19 +881,23 @@ impl Ui {
             id: task_id,
             kind,
             title: title.clone(),
+            is_dir,
+            size_text,
             detail: initial_detail.into(),
+            finished_date: None,
             fraction: 0.0,
             pulsing: true,
             status: TransferStatus::Running,
             local_path,
             cancel: Some(cancel.clone()),
+            row: None,
             row_bar: None,
             row_detail: None,
         });
         self.begin_spinner();
         self.update_transfer_badges();
         if self.content_stack.visible_child_name().as_deref() == Some("transfers") {
-            self.rebuild_transfer_list();
+            self.sync_transfer_list();
         }
         self.notify(
             NoticeKind::Info,
@@ -997,6 +1097,11 @@ impl Ui {
                     .iter_mut()
                     .find(|t| t.id == task_id)
                 {
+                    if let Some(row) = item.row.take() {
+                        ui.transfer_list_box.remove(&row);
+                        item.row_bar = None;
+                        item.row_detail = None;
+                    }
                     item.status = final_status;
                     item.pulsing = false;
                     item.fraction = if final_status == TransferStatus::Completed {
@@ -1005,13 +1110,17 @@ impl Ui {
                         0.0
                     };
                     item.detail = final_detail.clone();
+                    item.finished_date = glib::DateTime::now_local()
+                        .ok()
+                        .and_then(|dt| dt.format("%Y-%m-%d").ok())
+                        .map(|s| s.to_string());
                     item.cancel = None;
                 }
                 if final_status == TransferStatus::Completed {
                     ui.notify(NoticeKind::Success, &format!("{title}：{final_detail}"));
                 }
                 if ui.content_stack.visible_child_name().as_deref() == Some("transfers") {
-                    ui.rebuild_transfer_list();
+                    ui.sync_transfer_list();
                 }
                 ui.update_transfer_badges();
                 if !ui.has_active_transfers() {
@@ -1063,29 +1172,7 @@ impl Ui {
         glib::MainContext::default().spawn_local(async move {
             while let Some(event) = async_rx.recv().await {
                 if let Event::Trashed(id, name) = event {
-                    let mut row = ui.model.iter_first();
-                    while let Some(iter) = row {
-                        if ui
-                            .model
-                            .value(&iter, ID as i32)
-                            .get::<String>()
-                            .ok()
-                            .as_deref()
-                            == Some(&id)
-                        {
-                            ui.model.remove(&iter);
-                            ui.item_count.set(ui.item_count.get().saturating_sub(1));
-                            break;
-                        }
-                        row = ui.model.iter_next(&iter).then_some(iter);
-                    }
-                    if ui.item_count.get() == 0 {
-                        ui.show_empty_state(
-                            "folder-open-symbolic",
-                            "此文件夹为空",
-                            "拖入本地文件、右键空白处，或点击左上角「+ 新建」",
-                        );
-                    }
+                    ui.remove_model_entry(&id);
                     let key = parent_id(&ui.folder.borrow()).to_owned();
                     ui.dir_cache.borrow_mut().remove(&key);
                     if !ui.busy.get() {
@@ -1313,29 +1400,7 @@ impl Ui {
                     continue;
                 }
                 if let Event::Trashed(id, name) = event {
-                    let mut row = ui.model.iter_first();
-                    while let Some(iter) = row {
-                        if ui
-                            .model
-                            .value(&iter, ID as i32)
-                            .get::<String>()
-                            .ok()
-                            .as_deref()
-                            == Some(&id)
-                        {
-                            ui.model.remove(&iter);
-                            ui.item_count.set(ui.item_count.get().saturating_sub(1));
-                            break;
-                        }
-                        row = ui.model.iter_next(&iter).then_some(iter);
-                    }
-                    if ui.item_count.get() == 0 {
-                        ui.show_empty_state(
-                            "folder-open-symbolic",
-                            "此文件夹为空",
-                            "拖入本地文件、右键空白处，或点击左上角「+ 新建」",
-                        );
-                    }
+                    ui.remove_model_entry(&id);
                     let key = parent_id(&ui.folder.borrow()).to_owned();
                     ui.dir_cache.borrow_mut().remove(&key);
                     ui.status.set_text(&format!("已移到回收站：{name}"));
@@ -1535,12 +1600,10 @@ impl Ui {
     }
 
     fn prefetch_special_views(self: &Rc<Self>) {
+        let requests = drive::SPECIAL_VIEWS.map(|key| (key, self.dir_cache.borrow_mut().begin(key)));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         thread::spawn(move || {
-            let views = drive::prefetch_special_views();
-            if !views.is_empty() {
-                let _ = tx.send(views);
-            }
+            let _ = tx.send(drive::prefetch_special_views());
         });
         let ui = Rc::downgrade(self);
         glib::MainContext::default().spawn_local(async move {
@@ -1550,11 +1613,18 @@ impl Ui {
                     let current_key = parent_id(&ui.folder.borrow()).to_owned();
                     let mut cache = ui.dir_cache.borrow_mut();
                     let mut updated_current = None;
-                    for (key, entries) in views {
+                    let mut views: std::collections::HashMap<_, _> = views.into_iter().collect();
+                    for (key, request) in requests {
+                        if !cache.finish(key, request) {
+                            continue;
+                        }
+                        let Some(entries) = views.remove(key) else {
+                            continue;
+                        };
                         if key == current_key {
                             updated_current = Some(entries.clone());
                         }
-                        cache.insert(key, (now, entries));
+                        cache.insert(key.to_owned(), (now, entries));
                     }
                     drop(cache);
                     if let Some(entries) = updated_current {
@@ -1611,7 +1681,9 @@ impl Ui {
 
         if !self.busy.get() && !self.has_active_transfers() && self.toolbar.is_sensitive() {
             let total = self.item_count.get();
-            if count == 0 {
+            if count == 0 && self.model_cursor.get() < self.current_entries.borrow().len() {
+                self.status.set_text("正在加载目录…");
+            } else if count == 0 {
                 self.status.set_text(&format!("共 {total} 项"));
             } else {
                 let file_bytes: i64 = items
@@ -1642,11 +1714,7 @@ impl Ui {
         if force_fresh {
             self.dir_cache.borrow_mut().remove(&key);
         } else {
-            let cached = self
-                .dir_cache
-                .borrow()
-                .get(&key)
-                .map(|(ts, entries)| (ts.elapsed(), entries.clone()));
+            let cached = self.dir_cache.borrow_mut().lookup(&key);
             if let Some((age, entries)) = cached {
                 if let Some(prev) = self.nav_cancel.borrow_mut().take() {
                     prev.cancel();
@@ -1690,6 +1758,7 @@ impl Ui {
         }
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let request = self.dir_cache.borrow_mut().begin(parent_id(&folder));
         let target_folder = folder.clone();
         let cancel_bg = cancel.clone();
         thread::spawn(move || {
@@ -1704,12 +1773,22 @@ impl Ui {
                 if let Some(ui) = ui.upgrade() {
                     ui.end_spinner();
                     ui.end_nav_progress();
+                    let key = parent_id(&folder);
+                    let current = ui.dir_cache.borrow_mut().finish(key, request);
                     if ui.nav_seq.get() != seq || cancel.is_cancelled() {
                         return;
                     }
                     ui.nav_cancel.borrow_mut().take();
+                    if !current {
+                        ui.navigate_internal(folder, false, false);
+                        return;
+                    }
                     match res {
                         Ok(entries) => {
+                            ui.dir_cache.borrow_mut().insert(
+                                key.to_owned(),
+                                (std::time::Instant::now(), entries.clone()),
+                            );
                             let same_dir = parent_id(&ui.folder.borrow()) == parent_id(&folder);
                             ui.show_directory(folder, entries, same_dir);
                             ui.refresh_account();
@@ -1727,6 +1806,10 @@ impl Ui {
 
     fn silent_revalidate(self: &Rc<Self>, folder: Folder) {
         let key = parent_id(&folder).to_owned();
+        if self.dir_cache.borrow().is_pending(&key) {
+            return;
+        }
+        let request = self.dir_cache.borrow_mut().begin(&key);
         self.begin_nav_progress();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         thread::spawn(move || {
@@ -1738,26 +1821,17 @@ impl Ui {
             if let Some(maybe_entries) = rx.recv().await {
                 if let Some(ui) = ui.upgrade() {
                     ui.end_nav_progress();
+                    let key = parent_id(&folder).to_owned();
+                    let mut cache = ui.dir_cache.borrow_mut();
+                    if !cache.finish(&key, request) {
+                        return;
+                    }
                     let Some(entries) = maybe_entries else {
                         return;
                     };
-                    let key = parent_id(&folder).to_owned();
-                    let changed = ui
-                        .dir_cache
-                        .borrow()
-                        .get(&key)
-                        .is_none_or(|(_, old)| {
-                            old.len() != entries.len()
-                                || old.iter().zip(entries.iter()).any(|(a, b)| {
-                                    a.id != b.id
-                                        || a.name != b.name
-                                        || a.size != b.size
-                                        || a.modified != b.modified
-                                })
-                        });
-                    ui.dir_cache
-                        .borrow_mut()
-                        .insert(key.clone(), (std::time::Instant::now(), entries.clone()));
+                    let changed = cache.values.get(&key).is_none_or(|(_, old)| *old != entries);
+                    cache.insert(key.clone(), (std::time::Instant::now(), entries.clone()));
+                    drop(cache);
                     if changed && parent_id(&ui.folder.borrow()) == key {
                         ui.show_directory(folder, entries, true);
                         ui.update_actions();
@@ -1873,46 +1947,139 @@ impl Ui {
         scroll_to_end(self.breadcrumb_scroll.clone());
     }
 
-    fn populate_model(&self, query: &str) {
-        let q = query.trim().to_ascii_lowercase();
-        let entries = self.current_entries.borrow();
-        let now = glib::DateTime::now_local().ok();
-        self.model.clear();
-        let mut shown = 0usize;
-        for entry in entries.iter() {
-            let kind = file_kind_label(entry);
-            if !q.is_empty()
-                && !entry.name.to_ascii_lowercase().contains(&q)
-                && !kind.to_ascii_lowercase().contains(&q)
-            {
-                continue;
+    fn remove_model_entry(&self, id: &str) {
+        let mut entries = self.current_entries.borrow_mut();
+        if let Some(index) = entries.iter().position(|entry| entry.id == id) {
+            entries.remove(index);
+            if index < self.model_cursor.get() {
+                self.model_cursor.set(self.model_cursor.get() - 1);
             }
-            let size = if entry.is_dir {
-                "—".to_owned()
-            } else {
-                display_size(entry.size)
-            };
-            let modified_str = display_modified_with_now(entry.modified, now.as_ref());
-            let icon_pixbuf = resolve_entry_icon(entry);
-            self.model.insert_with_values(
-                None,
-                &[
-                    (NAME, &entry.name),
-                    (KIND, &kind),
-                    (SIZE, &size),
-                    (IS_DIRECTORY, &entry.is_dir),
-                    (ID, &entry.id),
-                    (MIME, &entry.mime),
-                    (ICON, &icon_pixbuf),
-                    (RAW_SIZE, &entry.size),
-                    (MODIFIED, &modified_str),
-                    (RAW_MODIFIED, &entry.modified),
-                ],
-            );
-            shown += 1;
         }
-        self.item_count.set(shown);
-        if entries.is_empty() {
+        drop(entries);
+        let mut row = self.model.iter_first();
+        while let Some(iter) = row {
+            if self
+                .model
+                .value(&iter, ID as i32)
+                .get::<String>()
+                .ok()
+                .as_deref()
+                == Some(id)
+            {
+                self.model.remove(&iter);
+                self.item_count.set(self.item_count.get().saturating_sub(1));
+                break;
+            }
+            row = self.model.iter_next(&iter).then_some(iter);
+        }
+        if self.item_count.get() == 0
+            && self.model_cursor.get() == self.current_entries.borrow().len()
+            && self.content_stack.visible_child_name().as_deref() != Some("transfers")
+        {
+            self.finish_model();
+        }
+    }
+
+    fn populate_model(
+        self: &Rc<Self>,
+        query: String,
+        append: bool,
+        selected: std::collections::HashSet<String>,
+        scroll: Option<f64>,
+    ) {
+        let generation = self.model_generation.get().wrapping_add(1);
+        self.model_generation.set(generation);
+        self.model_query.replace(query.clone());
+        if !append {
+            self.model.clear();
+            self.model_cursor.set(0);
+            self.item_count.set(0);
+        }
+        self.content_stack.set_visible_child_name("list");
+        let query = query.trim().to_ascii_lowercase();
+        let now = glib::DateTime::now_local().ok();
+        let initial_cursor = self.model_cursor.get();
+        let weak = Rc::downgrade(self);
+        let render = move || {
+            let Some(ui) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if ui.model_generation.get() != generation {
+                return glib::ControlFlow::Break;
+            }
+            let entries = ui.current_entries.borrow();
+            let start = ui.model_cursor.get();
+            let batch = row_batch(start, entries.len());
+            let end = batch.end;
+            let mut shown = ui.item_count.get();
+            for entry in &entries[batch] {
+                let kind = file_kind_label(entry);
+                if !query.is_empty()
+                    && !entry.name.to_ascii_lowercase().contains(&query)
+                    && !kind.to_ascii_lowercase().contains(&query)
+                {
+                    continue;
+                }
+                let size = if entry.is_dir {
+                    "—".to_owned()
+                } else {
+                    display_size(entry.size)
+                };
+                let modified_str = display_modified_with_now(entry.modified, now.as_ref());
+                let icon_pixbuf = resolve_entry_icon(entry);
+                let iter = ui.model.insert_with_values(
+                    None,
+                    &[
+                        (NAME, &entry.name),
+                        (KIND, &kind),
+                        (SIZE, &size),
+                        (IS_DIRECTORY, &entry.is_dir),
+                        (ID, &entry.id),
+                        (MIME, &entry.mime),
+                        (ICON, &icon_pixbuf),
+                        (RAW_SIZE, &entry.size),
+                        (MODIFIED, &modified_str),
+                        (RAW_MODIFIED, &entry.modified),
+                        (CHECKSUM, &entry.checksum),
+                    ],
+                );
+                if !append && selected.contains(&entry.id) {
+                    ui.tree.selection().select_iter(&iter);
+                }
+                shown += 1;
+            }
+            ui.item_count.set(shown);
+            ui.model_cursor.set(end);
+            if end < entries.len() {
+                return glib::ControlFlow::Continue;
+            }
+            drop(entries);
+            if ui.content_stack.visible_child_name().as_deref() != Some("transfers") {
+                ui.finish_model();
+                if start != initial_cursor {
+                    ui.update_actions();
+                }
+            }
+            if let Some(vpos) = scroll.filter(|_| !append) {
+                let weak = Rc::downgrade(&ui);
+                glib::idle_add_local_once(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        if ui.model_generation.get() == generation {
+                            let adj = ui.tree_scroll.vadjustment();
+                            adj.set_value(vpos.min((adj.upper() - adj.page_size()).max(0.0)));
+                        }
+                    }
+                });
+            }
+            glib::ControlFlow::Break
+        };
+        if render() == glib::ControlFlow::Continue {
+            glib::idle_add_local(render);
+        }
+    }
+
+    fn finish_model(&self) {
+        if self.current_entries.borrow().is_empty() {
             if self.is_trash_view() {
                 self.show_empty_state(
                     "user-trash-symbolic",
@@ -1926,7 +2093,7 @@ impl Ui {
                     "拖入本地文件、右键空白处，或点击左上角「+ 新建」",
                 );
             }
-        } else if shown == 0 {
+        } else if self.item_count.get() == 0 {
             self.show_empty_state(
                 "edit-find-symbolic",
                 "没有匹配的项目",
@@ -1996,10 +2163,6 @@ impl Ui {
         } else {
             None
         };
-        self.dir_cache.borrow_mut().insert(
-            parent_id(&folder).to_owned(),
-            (std::time::Instant::now(), entries.clone()),
-        );
         if let Some(md) = self.mydrive_root.borrow().clone() {
             if folder.len() == 1 && folder[0].0 == md.0 {
                 self.rebuild_mydrive_sidebar(&md, &entries);
@@ -2016,7 +2179,6 @@ impl Ui {
         });
         let total = entries.len();
         self.folder.replace(folder.clone());
-        self.current_entries.replace(entries);
         let active_query = if preserve_view && self.search_bar.is_search_mode() {
             self.search_entry.text().to_string()
         } else {
@@ -2026,32 +2188,14 @@ impl Ui {
             }
             String::new()
         };
-        self.populate_model(&active_query);
-        if preserve_view {
-            if !saved_selected.is_empty() {
-                let selection = self.tree.selection();
-                let mut row = self.model.iter_first();
-                while let Some(iter) = row {
-                    if self
-                        .model
-                        .value(&iter, ID as i32)
-                        .get::<String>()
-                        .ok()
-                        .is_some_and(|id| saved_selected.contains(&id))
-                    {
-                        selection.select_iter(&iter);
-                    }
-                    row = self.model.iter_next(&iter).then_some(iter);
-                }
-            }
-            if let Some(vpos) = saved_scroll {
-                let adj = self.tree_scroll.vadjustment();
-                glib::idle_add_local_once(move || {
-                    let max = (adj.upper() - adj.page_size()).max(0.0);
-                    adj.set_value(vpos.min(max));
-                });
-            }
-        } else {
+        let append = preserve_view && can_append_rows(
+            &self.current_entries.borrow(), &entries, self.model_cursor.get(),
+            &self.model_query.borrow(), &active_query,
+        );
+        self.current_entries.replace(entries);
+        self.search_seq.set(self.search_seq.get().wrapping_add(1));
+        self.populate_model(active_query, append, saved_selected, saved_scroll);
+        if !preserve_view {
             self.tree_scroll.vadjustment().set_value(0.0);
         }
         self.rebuild_breadcrumbs(&folder);
@@ -2063,7 +2207,11 @@ impl Ui {
         };
         self.header.set_subtitle(Some(&subtitle));
         if !self.busy.get() {
-            self.status.set_text(&format!("共 {total} 项"));
+            if self.model_cursor.get() < total {
+                self.status.set_text("正在加载目录…");
+            } else {
+                self.status.set_text(&format!("共 {} 项", self.item_count.get()));
+            }
         }
         self.folder.replace(folder);
         self.prefetch_visible_subfolders();
@@ -2076,11 +2224,7 @@ impl Ui {
                 .borrow()
                 .iter()
                 .filter(|e| e.is_dir)
-                .filter(|e| {
-                    cache
-                        .get(&e.id)
-                        .is_none_or(|(ts, _)| ts.elapsed() >= Duration::from_secs(60))
-                })
+                .filter(|e| !cache.values.contains_key(&e.id) && !cache.is_pending(&e.id))
                 .take(20)
                 .map(|e| e.id.clone())
                 .collect()
@@ -2088,21 +2232,26 @@ impl Ui {
         if subfolders.is_empty() {
             return;
         }
+        let requests: Vec<_> = subfolders
+            .iter()
+            .map(|key| (key.clone(), self.dir_cache.borrow_mut().begin(key)))
+            .collect();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         thread::spawn(move || {
-            let map = drive::prefetch_folders(&subfolders);
-            if !map.is_empty() {
-                let _ = tx.send(map);
-            }
+            let _ = tx.send(drive::prefetch_folders(&subfolders));
         });
         let ui = Rc::downgrade(self);
         glib::MainContext::default().spawn_local(async move {
-            if let Some(map) = rx.recv().await {
+            if let Some(mut map) = rx.recv().await {
                 if let Some(ui) = ui.upgrade() {
                     let now = std::time::Instant::now();
                     let mut cache = ui.dir_cache.borrow_mut();
-                    for (key, entries) in map {
-                        cache.entry(key).or_insert((now, entries));
+                    for (key, request) in requests {
+                        if cache.finish(&key, request) {
+                            if let Some(entries) = map.remove(&key) {
+                                cache.insert(key, (now, entries));
+                            }
+                        }
                     }
                 }
             }
@@ -2140,10 +2289,12 @@ impl Ui {
         initial_dir: Option<PathBuf>,
         on_selected: impl FnOnce(Rc<Ui>, PathBuf) + 'static,
     ) {
-        // Use a non-modal, detached window so it never locks or covers the main window.
+        // Use a normal, non-modal, detached window so it opens normally and can be moved
+        // freely to reveal or interact with the main window behind it.
         let dialog = FileChooserDialog::new(Some(title), None::<&ApplicationWindow>, action);
         dialog.set_modal(false);
-        dialog.set_position(gtk::WindowPosition::None);
+        dialog.set_type_hint(gtk::gdk::WindowTypeHint::Normal);
+        dialog.set_position(gtk::WindowPosition::Center);
         dialog.set_default_size(680, 460);
         if let Some(app_icon) = render_svg_pixbuf(APP_ICON_SVG, 64) {
             dialog.set_icon(Some(&app_icon));
@@ -2158,27 +2309,6 @@ impl Ui {
         }
         if let Some(name) = name {
             dialog.set_current_name(name);
-        }
-        // Position beside the main window on X11 when screen space allows.
-        let (wx, wy) = self.window.position();
-        let (ww, _) = self.window.size();
-        if let Some(display) = gtk::gdk::Display::default() {
-            if let Some(monitor) = self
-                .window
-                .window()
-                .and_then(|w| display.monitor_at_window(&w))
-                .or_else(|| display.primary_monitor())
-            {
-                let geo = monitor.workarea();
-                let dialog_w = 680;
-                let right_x = wx + ww + 16;
-                let left_x = wx - dialog_w - 16;
-                if right_x + dialog_w <= geo.x() + geo.width() {
-                    dialog.move_(right_x, wy.max(geo.y()));
-                } else if left_x >= geo.x() {
-                    dialog.move_(left_x, wy.max(geo.y()));
-                }
-            }
         }
         let callback = RefCell::new(Some(on_selected));
         let ui = Rc::downgrade(self);
@@ -2212,15 +2342,10 @@ impl Ui {
         if paths.is_empty() {
             return;
         }
-        let mut existing = std::collections::HashSet::new();
+        let entries = self.current_entries.borrow();
+        let existing: std::collections::HashSet<_> =
+            entries.iter().map(|entry| entry.name.as_str()).collect();
         let mut names = std::collections::HashSet::new();
-        let mut row = self.model.iter_first();
-        while let Some(iter) = row {
-            if let Ok(name) = self.model.value(&iter, NAME as i32).get::<String>() {
-                existing.insert(name);
-            }
-            row = self.model.iter_next(&iter).then_some(iter);
-        }
         for path in &paths {
             let Some(name) = path
                 .file_name()
@@ -2244,10 +2369,26 @@ impl Ui {
         } else {
             format!("{} 个上传项目", paths.len())
         };
+        let is_dir = paths.len() == 1 && paths[0].is_dir();
+        let size_text = if paths.len() == 1 && paths[0].is_file() {
+            paths[0]
+                .metadata()
+                .map(|m| display_size(m.len() as i64))
+                .unwrap_or_else(|_| "--".into())
+        } else {
+            "--".into()
+        };
         let folder = self.folder.borrow().clone();
         let cancel = gio::Cancellable::new();
         let cancel_bg = cancel.clone();
-        self.spawn_transfer_task(TransferKind::Upload, title, None, cancel, move |events| {
+        self.spawn_transfer_task(
+            TransferKind::Upload,
+            title,
+            is_dir,
+            size_text,
+            None,
+            cancel,
+            move |events| {
             let upload = drive::upload_paths(parent_id(&folder), paths, &events, &cancel_bg);
             if !cancel_bg.is_cancelled() {
                 upload?;
@@ -2429,7 +2570,7 @@ impl Ui {
             .filter_map(|path| {
                 let row = model.iter(path)?;
                 Some(Entry {
-                    checksum: None,
+                    checksum: model.value(&row, CHECKSUM as i32).get::<String>().ok(),
                     id: model.value(&row, ID as i32).get().ok()?,
                     name: model.value(&row, NAME as i32).get().ok()?,
                     is_dir: model.value(&row, IS_DIRECTORY as i32).get().ok()?,
@@ -2454,7 +2595,7 @@ impl Ui {
                 items.push(item);
             }
         }
-        let Some(first) = items.first() else {
+        let Some(_first) = items.first() else {
             self.notify(
                 NoticeKind::Warning,
                 &format!(
@@ -2463,38 +2604,155 @@ impl Ui {
             );
             return;
         };
-        let directory = items.len() > 1 || first.is_dir;
+        self.show_download_dialog(items, skipped);
+    }
+
+    fn show_download_dialog(self: &Rc<Self>, items: Vec<Entry>, skipped: usize) {
         let initial_dir = self
             .last_download_dir
             .borrow()
             .clone()
-            .or_else(|| glib::user_special_dir(glib::UserDirectory::Downloads));
-        if directory {
-            self.choose_file_async(
-                "下载到目录",
+            .or_else(load_default_download_dir)
+            .or_else(|| glib::user_special_dir(glib::UserDirectory::Downloads))
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        let win = gtk::Window::new(gtk::WindowType::Toplevel);
+        win.set_title("下载");
+        win.set_modal(false);
+        win.set_type_hint(gtk::gdk::WindowTypeHint::Normal);
+        win.set_position(gtk::WindowPosition::None);
+        win.set_default_size(450, 200);
+        win.set_resizable(false);
+        if let Some(app_icon) = render_svg_pixbuf(APP_ICON_SVG, 64) {
+            win.set_icon(Some(&app_icon));
+        }
+        let (wx, wy) = self.window.position();
+        let (ww, wh) = self.window.size();
+        let mut target_x = wx + ww - 260;
+        let mut target_y = wy + ((wh - 200) * 6) / 10;
+        if let Some(display) = gtk::gdk::Display::default() {
+            if let Some(monitor) = self
+                .window
+                .window()
+                .and_then(|w| display.monitor_at_window(&w))
+                .or_else(|| display.primary_monitor())
+            {
+                let geo = monitor.workarea();
+                let max_x = (geo.x() + geo.width() - 450).max(geo.x());
+                let max_y = (geo.y() + geo.height() - 220).max(geo.y());
+                target_x = target_x.clamp(geo.x(), max_x);
+                target_y = target_y.clamp(geo.y(), max_y);
+            }
+        }
+        win.move_(target_x.max(0), target_y.max(0));
+
+        let content = gtk::Box::new(Orientation::Vertical, 14);
+        content.set_margin_top(18);
+        content.set_margin_bottom(16);
+        content.set_margin_start(22);
+        content.set_margin_end(22);
+
+        // Row 1: Item icon + title
+        let head = gtk::Box::new(Orientation::Horizontal, 10);
+        let first = &items[0];
+        let icon = resolve_entry_icon(first)
+            .map(|pb| gtk::Image::from_pixbuf(Some(&pb)))
+            .unwrap_or_else(|| {
+                gtk::Image::from_icon_name(Some("folder-download-symbolic"), gtk::IconSize::Menu)
+            });
+        let title_text = if items.len() == 1 {
+            first.name.clone()
+        } else {
+            format!("{} 等 {} 个项目", first.name, items.len())
+        };
+        let title_lbl = Label::new(Some(&title_text));
+        title_lbl.style_context().add_class("dw-transfer-title");
+        title_lbl.set_xalign(0.0);
+        title_lbl.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        head.pack_start(&icon, false, false, 0);
+        head.pack_start(&title_lbl, true, true, 0);
+        content.pack_start(&head, false, false, 0);
+
+        // Row 2: 下载到 + Entry + 浏览
+        let dir_row = gtk::Box::new(Orientation::Horizontal, 8);
+        let dir_lbl = Label::new(Some("下载到："));
+        let dir_entry = gtk::Entry::new();
+        dir_entry.set_text(&initial_dir.to_string_lossy());
+        dir_entry.set_hexpand(true);
+        let browse_btn = Button::with_label("浏览");
+        dir_row.pack_start(&dir_lbl, false, false, 0);
+        dir_row.pack_start(&dir_entry, true, true, 0);
+        dir_row.pack_start(&browse_btn, false, false, 0);
+        content.pack_start(&dir_row, false, false, 0);
+
+        // Row 3: 设为默认路径
+        let default_check = gtk::CheckButton::with_label("设为默认路径");
+        default_check.set_active(load_default_download_dir().as_ref() == Some(&initial_dir));
+        content.pack_start(&default_check, false, false, 0);
+
+        // Row 4: 取消 + 确定
+        let btn_row = gtk::Box::new(Orientation::Horizontal, 10);
+        let cancel_btn = Button::with_label("取消");
+        cancel_btn.set_size_request(76, -1);
+        let ok_btn = Button::with_label("确定");
+        ok_btn.set_size_request(76, -1);
+        ok_btn.style_context().add_class("suggested-action");
+        btn_row.pack_end(&ok_btn, false, false, 0);
+        btn_row.pack_end(&cancel_btn, false, false, 0);
+        content.pack_end(&btn_row, false, false, 0);
+
+        win.add(&content);
+
+        browse_btn.connect_clicked(glib::clone!(@weak self as ui, @weak dir_entry => move |_| {
+            let cur = expand_tilde_path(&dir_entry.text());
+            ui.choose_file_async(
+                "选择下载目录",
                 FileChooserAction::SelectFolder,
                 None,
-                initial_dir,
-                move |ui, path| {
-                    ui.last_download_dir.replace(Some(path.clone()));
-                    ui.start_download_with_skipped(items, path, true, skipped);
-                },
+                cur.is_dir().then_some(cur),
+                glib::clone!(@weak dir_entry => move |_, chosen| {
+                    dir_entry.set_text(&chosen.to_string_lossy());
+                }),
             );
-        } else {
-            let suggested = download_name(&first.name, &first.mime);
-            self.choose_file_async(
-                "保存下载文件",
-                FileChooserAction::Save,
-                Some(&suggested),
-                initial_dir,
-                move |ui, path| {
-                    if let Some(parent) = path.parent() {
-                        ui.last_download_dir.replace(Some(parent.to_path_buf()));
-                    }
-                    ui.start_download_with_skipped(items, path, false, skipped);
-                },
-            );
-        }
+        }));
+
+        cancel_btn.connect_clicked(glib::clone!(@weak win => move |_| {
+            win.close();
+        }));
+
+        let items_rc = Rc::new(RefCell::new(Some(items)));
+        let submit = glib::clone!(@weak self as ui, @weak win, @weak dir_entry, @weak default_check, @strong items_rc => move || {
+            let dir = expand_tilde_path(&dir_entry.text());
+            if !dir.is_dir() {
+                ui.notify(NoticeKind::Warning, "所选下载目录不存在，请重新选择。");
+                return;
+            }
+            ui.last_download_dir.replace(Some(dir.clone()));
+            if default_check.is_active() {
+                save_default_download_dir(&dir);
+            }
+            if let Some(items) = items_rc.borrow_mut().take() {
+                win.close();
+                ui.start_download_with_skipped(items, dir, true, skipped);
+            }
+        });
+
+        let submit_click = submit.clone();
+        ok_btn.connect_clicked(move |_| submit_click());
+        dir_entry.connect_activate(move |_| submit());
+        win.connect_key_press_event(|w, ev| {
+            if ev.keyval() == gtk::gdk::keys::constants::Escape {
+                w.close();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+
+        win.show_all();
+        win.move_(target_x.max(0), target_y.max(0));
+        dir_entry.select_region(0, 0);
+        ok_btn.grab_focus();
     }
     fn start_download(
         self: &Rc<Self>,
@@ -2534,6 +2792,12 @@ impl Ui {
         } else {
             format!("{} 等 {} 个项目", items[0].name, items.len())
         };
+        let is_dir = items.len() == 1 && items[0].is_dir;
+        let size_text = if items.len() == 1 && !items[0].is_dir && items[0].size >= 0 {
+            display_size(items[0].size)
+        } else {
+            "--".into()
+        };
         let mut targets = std::collections::HashSet::new();
         let mut jobs = Vec::new();
         for item in items {
@@ -2548,12 +2812,19 @@ impl Ui {
             }
             jobs.push((item, dest));
         }
+        let reveal_target = if jobs.len() == 1 {
+            jobs[0].1.clone()
+        } else {
+            destination
+        };
         let cancel = gio::Cancellable::new();
         let cancel_bg = cancel.clone();
         self.spawn_transfer_task(
             TransferKind::Download,
             title,
-            Some(destination),
+            is_dir,
+            size_text,
+            Some(reveal_target),
             cancel,
             move |events| {
                 let folder_skipped = download_jobs(jobs, &events, &cancel_bg)?;
@@ -2603,41 +2874,24 @@ impl Ui {
             if is_preview_image(&name, &mime) {
                 self.preview_image(id, name, mime);
             } else if is_preview_pdf(&name, &mime) {
-                self.preview_pdf(id, name, mime);
+                self.open_external_preview(id, name, mime, false);
             } else if is_preview_text(&name, &mime) {
                 self.preview_text(id, name, mime);
             }
         }
     }
 
-    fn preview_pdf(self: &Rc<Self>, id: String, name: String, mime: String) {
+    fn open_external_preview(self: &Rc<Self>, id: String, name: String, mime: String, markdown: bool) {
         let Some((cancel, checksum)) = self.begin_preview(&id) else {
             return;
         };
-        self.status.set_text(&format!("正在后台读取 PDF：{name}…"));
+        self.status.set_text(&format!("正在后台读取全文：{name}…"));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let name_bg = name.clone();
         let id_bg = id.clone();
         let cancel_bg = cancel.clone();
         thread::spawn(move || {
-            let res: JobResult<PathBuf> = (|| {
-                let dir = dir_cache_path()
-                    .and_then(|p| p.parent().map(|d| d.join("preview")))
-                    .unwrap_or_else(std::env::temp_dir);
-                std::fs::create_dir_all(&dir)?;
-                let safe = download_name(&name_bg, &mime);
-                let path = dir.join(safe);
-                let (ev_tx, _ev_rx) = mpsc::channel();
-                drive::download_cancellable(
-                    &id_bg,
-                    &mime,
-                    checksum.as_deref(),
-                    &path,
-                    &ev_tx,
-                    &cancel_bg,
-                )?;
-                Ok(path)
-            })();
+            let res = download_preview(&id_bg, &name_bg, &mime, checksum.as_deref(), &cancel_bg);
             let _ = tx.send(res.map_err(|e| e.to_string()));
         });
         let ui = Rc::downgrade(self);
@@ -2649,6 +2903,7 @@ impl Ui {
                         return;
                     }
                     match res {
+                        Ok(path) if markdown => ui.open_markdown(&path),
                         Ok(path) => {
                             let uri = gio::File::for_path(&path).uri();
                             match gio::AppInfo::launch_default_for_uri(
@@ -2665,11 +2920,20 @@ impl Ui {
                                 ),
                             }
                         }
-                        Err(e) => ui.notify(NoticeKind::Warning, &format!("PDF 预览失败：{e}")),
+                        Err(e) => ui.notify(NoticeKind::Warning, &format!("文件预览失败：{e}")),
                     }
                 }
             }
         });
+    }
+
+    fn open_markdown(self: &Rc<Self>, path: &std::path::Path) {
+        match std::process::Command::new("mdview").arg(path).spawn() {
+            Ok(mut child) => {
+                thread::spawn(move || { let _ = child.wait(); });
+            }
+            Err(e) => self.notify(NoticeKind::Warning, &format!("无法启动 mdview：{e}")),
+        }
     }
 
     fn preview_text(self: &Rc<Self>, id: String, name: String, mime: String) {
@@ -2680,37 +2944,10 @@ impl Ui {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let name_bg = name.clone();
         let id_bg = id.clone();
+        let mime_bg = mime.clone();
         let cancel_bg = cancel.clone();
         thread::spawn(move || {
-            let res: JobResult<(String, PathBuf)> = (|| {
-                let dir = dir_cache_path()
-                    .and_then(|p| p.parent().map(|d| d.join("preview")))
-                    .unwrap_or_else(std::env::temp_dir);
-                std::fs::create_dir_all(&dir)?;
-                let path = dir.join(download_name(&name_bg, &mime));
-                let (ev_tx, _ev_rx) = mpsc::channel();
-                drive::download_cancellable(
-                    &id_bg,
-                    &mime,
-                    checksum.as_deref(),
-                    &path,
-                    &ev_tx,
-                    &cancel_bg,
-                )?;
-                const LIMIT: usize = 1024 * 1024;
-                let raw = std::fs::read(&path)?;
-                let mut text = if raw.len() > LIMIT {
-                    let mut s = String::from_utf8_lossy(&raw[..LIMIT]).into_owned();
-                    s.push_str("\n\n…（文件超过 1 MiB，已截断预览）");
-                    s
-                } else {
-                    String::from_utf8_lossy(&raw).into_owned()
-                };
-                if text.is_empty() {
-                    text = "（空文件）".into();
-                }
-                Ok((text, path))
-            })();
+            let res = read_text_preview(&id_bg, &name_bg, &mime_bg, checksum.as_deref(), &cancel_bg);
             let _ = tx.send(res.map_err(|e| e.to_string()));
         });
         let ui = Rc::downgrade(self);
@@ -2745,16 +2982,12 @@ impl Ui {
                                     Some("用 mdview 渲染"),
                                     "使用本地 mdview 渲染 Markdown / LaTeX / Mermaid",
                                 );
-                                let path_clone = path.clone();
+                                let filename = name.clone();
                                 md_btn.connect_clicked(glib::clone!(@weak ui => move |_| {
-                                    match std::process::Command::new("mdview").arg(&path_clone).spawn() {
-                                        Ok(mut child) => {
-                                            thread::spawn(move || { let _ = child.wait(); });
-                                        }
-                                        Err(e) => ui.notify(
-                                            NoticeKind::Warning,
-                                            &format!("无法启动 mdview：{e}"),
-                                        ),
+                                    if let Some(path) = &path {
+                                        ui.open_markdown(path);
+                                    } else {
+                                        ui.open_external_preview(id.clone(), filename.clone(), mime.clone(), true);
                                     }
                                 }));
                                 bar.pack_end(&md_btn);
@@ -3395,7 +3628,7 @@ impl Ui {
             } else if is_preview_image(&name, &mime) {
                 self.preview_image(id, name, mime);
             } else if is_preview_pdf(&name, &mime) {
-                self.preview_pdf(id, name, mime);
+                self.open_external_preview(id, name, mime, false);
             } else if is_preview_text(&name, &mime) {
                 self.preview_text(id, name, mime);
             } else {
@@ -3519,7 +3752,14 @@ fn download_files(
             };
             let mut fetch = || -> JobResult<()> {
                 drive::ensure_active(cancel)?;
-                session.fetch(&entry.id, &entry.mime, path, &mut report, cancel)?;
+                session.fetch(
+                    &entry.id,
+                    &entry.mime,
+                    entry.checksum.as_deref(),
+                    path,
+                    &mut report,
+                    cancel,
+                )?;
                 drive::ensure_active(cancel)?;
                 if let Some(digest) = &entry.checksum {
                     content_cache::remember(&entry.id, digest, path);
@@ -3621,6 +3861,78 @@ fn can_trash(id: &str, dir: bool) -> bool {
     }
     id != "root"
 }
+fn read_text_preview(
+    id: &str,
+    name: &str,
+    mime: &str,
+    checksum: Option<&str>,
+    cancel: &gio::Cancellable,
+) -> JobResult<(String, Option<PathBuf>)> {
+    use drive::TEXT_LIMIT;
+    let dir = preview_dir();
+    std::fs::create_dir_all(&dir)?;
+    let staging = tempfile::tempdir_in(&dir)?;
+    let pending = staging.path().join("text");
+    let (tx, _rx) = mpsc::channel();
+    drive::download_to(id, mime, checksum, &pending, &tx, cancel, true)?;
+    drive::ensure_active(cancel)?;
+    let raw = std::fs::read(&pending)?;
+    let mut text = String::from_utf8_lossy(&raw[..raw.len().min(TEXT_LIMIT)]).into_owned();
+    if raw.len() > TEXT_LIMIT {
+        text.push_str("\n\n…（文件超过 1 MiB，已截断预览）");
+        return Ok((text, None));
+    }
+    if text.is_empty() {
+        text = "（空文件）".into();
+    }
+    let path = if matches!(file_extension(name).as_deref(), Some("md" | "markdown")) {
+        let path = preview_path(&dir, id, checksum, name, mime)?;
+        std::fs::rename(pending, &path)?;
+        Some(path)
+    } else {
+        None
+    };
+    Ok((text, path))
+}
+
+fn preview_dir() -> PathBuf {
+    dir_cache_path()
+        .and_then(|p| p.parent().map(|d| d.join("preview")))
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+fn download_preview(
+    id: &str,
+    name: &str,
+    mime: &str,
+    checksum: Option<&str>,
+    cancel: &gio::Cancellable,
+) -> JobResult<PathBuf> {
+    let dir = preview_dir();
+    let path = preview_path(&dir, id, checksum, name, mime)?;
+    let staging = tempfile::tempdir_in(&dir)?;
+    let pending = staging.path().join("download");
+    let (tx, _rx) = mpsc::channel();
+    drive::download_cancellable(id, mime, checksum, &pending, &tx, cancel)?;
+    drive::ensure_active(cancel)?;
+    std::fs::rename(pending, &path)?;
+    Ok(path)
+}
+
+fn preview_path(
+    dir: &std::path::Path,
+    id: &str,
+    checksum: Option<&str>,
+    name: &str,
+    mime: &str,
+) -> io::Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let key = Sha256::digest(format!("{id}\0{}", checksum.unwrap_or_default()));
+    let dir = dir.join(format!("{key:x}"));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir.join(download_name(name, mime)))
+}
+
 fn download_name(name: &str, mime: &str) -> String {
     let mut name = name.replace('/', "／");
     if !valid_name(&name) {
@@ -3974,21 +4286,29 @@ fn custom_entry_svg(entry: &Entry) -> Option<(&'static str, &'static str)> {
     }
 }
 
+fn cached_svg_icon(key: &'static str, svg: &str) -> Option<gtk::gdk_pixbuf::Pixbuf> {
+    thread_local! {
+        static ICONS: RefCell<std::collections::HashMap<&'static str, gtk::gdk_pixbuf::Pixbuf>> =
+            RefCell::new(std::collections::HashMap::new());
+    }
+    ICONS.with(|icons| {
+        let mut icons = icons.borrow_mut();
+        if let Some(pb) = icons.get(key) {
+            return Some(pb.clone());
+        }
+        let pb = render_svg_pixbuf(svg, 22)?;
+        icons.insert(key, pb.clone());
+        Some(pb)
+    })
+}
+
 fn resolve_entry_icon(entry: &Entry) -> Option<gtk::gdk_pixbuf::Pixbuf> {
+    if let Some((key, svg)) = custom_entry_svg(entry) {
+        return cached_svg_icon(key, svg);
+    }
     thread_local! {
         static CACHE: RefCell<std::collections::HashMap<&'static str, gtk::gdk_pixbuf::Pixbuf>> =
             RefCell::new(std::collections::HashMap::new());
-    }
-    if let Some((key, svg)) = custom_entry_svg(entry) {
-        return CACHE.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            if let Some(pb) = cache.get(key) {
-                return Some(pb.clone());
-            }
-            let pb = render_svg_pixbuf(svg, 22)?;
-            cache.insert(key, pb.clone());
-            Some(pb)
-        });
     }
     let name = file_icon(entry);
     CACHE.with(|cache| {
@@ -4501,17 +4821,42 @@ fn install_css() {
             font-weight: 600;
         }
         .dw-transfer-list {
-            padding: 12px 18px;
+            padding: 0;
         }
-        .dw-transfer-row {
-            padding: 12px 14px;
-            border-radius: 10px;
-            border: 1px solid alpha(@borders, 0.6);
-            background-color: alpha(@theme_fg_color, 0.02);
+        .dw-transfer-subhead {
+            padding: 12px 18px 8px 18px;
         }
-        .dw-transfer-title {
+        .dw-transfer-section {
             font-weight: 600;
             font-size: 0.96em;
+        }
+        .dw-transfer-thead {
+            padding: 9px 18px;
+            background-color: alpha(@theme_fg_color, 0.035);
+            border-top: 1px solid alpha(@borders, 0.5);
+            border-bottom: 1px solid alpha(@borders, 0.65);
+        }
+        .dw-transfer-th {
+            font-size: 0.86em;
+            font-weight: 600;
+            opacity: 0.68;
+        }
+        .dw-transfer-row {
+            padding: 12px 18px;
+            border-bottom: 1px solid alpha(@borders, 0.45);
+        }
+        .dw-transfer-row:hover {
+            background-color: alpha(@theme_fg_color, 0.035);
+        }
+        .dw-transfer-ok-icon {
+            color: #1A73E8;
+        }
+        .dw-transfer-err-icon {
+            color: #D93025;
+        }
+        .dw-transfer-title {
+            font-weight: 500;
+            font-size: 0.94em;
         }
         .dw-transfer-detail {
             font-size: 0.85em;
@@ -4627,7 +4972,7 @@ fn dir_cache_path() -> Option<PathBuf> {
     Some(base.join("drive-workspace").join("dir-cache.json"))
 }
 
-fn load_disk_dir_cache() -> std::collections::HashMap<String, (std::time::Instant, Vec<Entry>)> {
+fn load_disk_dir_cache() -> dir_cache::Snapshot {
     let Some(path) = dir_cache_path() else {
         return Default::default();
     };
@@ -4645,9 +4990,7 @@ fn load_disk_dir_cache() -> std::collections::HashMap<String, (std::time::Instan
     raw.into_iter().map(|(k, v)| (k, (stale_ts, v))).collect()
 }
 
-fn save_disk_dir_cache(
-    cache: &std::collections::HashMap<String, (std::time::Instant, Vec<Entry>)>,
-) {
+fn save_disk_dir_cache(cache: &dir_cache::Snapshot) {
     let Some(path) = dir_cache_path() else {
         return;
     };
@@ -4656,7 +4999,6 @@ fn save_disk_dir_cache(
     }
     let snapshot: std::collections::HashMap<&String, &Vec<Entry>> = cache
         .iter()
-        .take(120)
         .map(|(k, (_, v))| (k, v))
         .collect();
     if let Ok(bytes) = serde_json::to_vec(&snapshot) {
@@ -4689,6 +5031,76 @@ fn save_window_state(state: WindowState) {
     if let Ok(bytes) = serde_json::to_vec(&state.sanitized()) {
         let _ = std::fs::write(path, bytes);
     }
+}
+
+fn default_download_dir_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("drive-workspace").join("download-dir.txt"))
+}
+
+fn load_default_download_dir() -> Option<PathBuf> {
+    let path = default_download_dir_path()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let dir = PathBuf::from(raw.trim());
+    dir.is_dir().then_some(dir)
+}
+
+fn save_default_download_dir(dir: &PathBuf) {
+    let Some(path) = default_download_dir_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, dir.to_string_lossy().as_bytes());
+}
+
+fn reveal_in_file_manager(path: &std::path::Path) -> JobResult<()> {
+    let target_uri = gio::File::for_path(path).uri().to_string();
+    if let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) {
+        let uris = vec![target_uri.as_str()];
+        let params = (uris, "").to_variant();
+        if bus
+            .call_sync(
+                Some("org.freedesktop.FileManager1"),
+                "/org/freedesktop/FileManager1",
+                "org.freedesktop.FileManager1",
+                "ShowItems",
+                Some(&params),
+                None,
+                gio::DBusCallFlags::NONE,
+                3000,
+                gio::Cancellable::NONE,
+            )
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+    let fallback_dir = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    let uri = gio::File::for_path(fallback_dir).uri();
+    gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE)?;
+    Ok(())
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    } else if trimmed == "~" {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home);
+        }
+    }
+    PathBuf::from(trimmed)
 }
 
 fn build(app: &Application) {
@@ -4798,6 +5210,7 @@ fn build(app: &Application) {
         i64::static_type(),
         String::static_type(),
         i64::static_type(),
+        String::static_type(),
     ]);
 
     // Keep folders pinned above files regardless of active sort column or direction.
@@ -5128,12 +5541,55 @@ fn build(app: &Application) {
     transfer_header.pack_start(&tab_done_btn, false, false, 0);
     transfer_header.pack_end(&transfer_clear_btn, false, false, 0);
 
-    let transfer_list_box = gtk::Box::new(Orientation::Vertical, 8);
-    transfer_list_box.style_context().add_class("dw-transfer-list");
+    let transfer_container = gtk::Box::new(Orientation::Vertical, 0);
+    transfer_container.style_context().add_class("dw-transfer-list");
+    // Subheader bar: section title on left, count on right (like Baidu Netdisk)
+    let subhead = gtk::Box::new(Orientation::Horizontal, 8);
+    subhead.style_context().add_class("dw-transfer-subhead");
+    let transfer_section = Label::new(None);
+    transfer_section.style_context().add_class("dw-transfer-section");
+    transfer_section.set_xalign(0.0);
+    let transfer_count = Label::new(None);
+    transfer_count.style_context().add_class("dw-transfer-detail");
+    subhead.pack_start(&transfer_section, true, true, 0);
+    subhead.pack_end(&transfer_count, false, false, 0);
+    transfer_container.pack_start(&subhead, false, false, 0);
+
+    // Table column header: 文件名 | 大小 | 状态 | 操作
+    let thead = gtk::Box::new(Orientation::Horizontal, 12);
+    thead.style_context().add_class("dw-transfer-thead");
+    let th_name = Label::new(Some("文件名"));
+    th_name.set_xalign(0.0);
+    th_name.style_context().add_class("dw-transfer-th");
+    let th_size = Label::new(Some("大小"));
+    th_size.set_xalign(0.0);
+    th_size.set_size_request(96, -1);
+    th_size.style_context().add_class("dw-transfer-th");
+    let th_status = Label::new(Some("状态"));
+    th_status.set_xalign(0.0);
+    th_status.set_size_request(230, -1);
+    th_status.style_context().add_class("dw-transfer-th");
+    let th_ops = Label::new(Some("操作"));
+    th_ops.set_xalign(0.0);
+    th_ops.set_size_request(84, -1);
+    th_ops.style_context().add_class("dw-transfer-th");
+    thead.pack_start(&th_name, true, true, 0);
+    thead.pack_start(&th_size, false, false, 0);
+    thead.pack_start(&th_status, false, false, 0);
+    thead.pack_start(&th_ops, false, false, 0);
+    transfer_container.pack_start(&thead, false, false, 0);
+
+    let transfer_list_box = gtk::Box::new(Orientation::Vertical, 0);
+    transfer_container.pack_start(&transfer_list_box, false, false, 0);
+    let transfer_empty = Label::new(None);
+    transfer_empty.style_context().add_class("dw-empty-desc");
+    transfer_empty.set_margin_top(48);
+    transfer_empty.set_no_show_all(true);
+    transfer_container.pack_start(&transfer_empty, false, false, 0);
     let transfer_scroll = ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
     transfer_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
     transfer_scroll.set_shadow_type(gtk::ShadowType::None);
-    transfer_scroll.add(&transfer_list_box);
+    transfer_scroll.add(&transfer_container);
 
     transfer_page.pack_start(&transfer_header, false, false, 0);
     transfer_page.pack_start(&transfer_scroll, true, true, 0);
@@ -5325,6 +5781,8 @@ fn build(app: &Application) {
     gap3.set_size_request(-1, 8);
     nav_list.pack_start(&gap3, false, false, 0);
     nav_list.pack_start(&nav_transfers, false, false, 0);
+    let nav_sync = make_nav("folder-sync-symbolic", "同步盘");
+    nav_list.pack_start(&nav_sync, false, false, 0);
 
     let sidebar_scroll = ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
     sidebar_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
@@ -5365,6 +5823,7 @@ fn build(app: &Application) {
     window.add(&root_paned);
 
     let ui = Rc::new(Ui {
+        sync: sync_ui::Control::default(),
         window,
         header,
         sidebar,
@@ -5409,6 +5868,9 @@ fn build(app: &Application) {
         transfer_tab: Cell::new(TransferTab::Downloading),
         transfer_tab_btns: transfer_tab_btns.clone(),
         transfer_list_box,
+        transfer_section,
+        transfer_count,
+        transfer_empty,
         transfer_clear_btn: transfer_clear_btn.clone(),
         transfers: RefCell::new(Vec::new()),
         transfer_seq: Cell::new(0),
@@ -5429,7 +5891,10 @@ fn build(app: &Application) {
         status,
         folder: RefCell::new(Vec::new()),
         current_entries: RefCell::new(Vec::new()),
-        dir_cache: RefCell::new(load_disk_dir_cache()),
+        model_generation: Cell::new(0),
+        model_cursor: Cell::new(0),
+        model_query: RefCell::new(String::new()),
+        dir_cache: RefCell::new(dir_cache::DirCache::new(load_disk_dir_cache())),
         cached_accounts: RefCell::new(None),
         item_count: Cell::new(0),
         busy: Cell::new(false),
@@ -5496,6 +5961,7 @@ fn build(app: &Application) {
     nav_trash.connect_clicked(glib::clone!(@weak ui => move |_| {
         ui.navigate(vec![("view:trash".into(), "回收站".into())]);
     }));
+    sync_ui::install(&ui, &nav_sync);
     nav_transfers.connect_clicked(glib::clone!(@weak ui => move |_| {
         ui.show_transfers_view(None);
     }));
@@ -5506,8 +5972,13 @@ fn build(app: &Application) {
         }));
     }
     transfer_clear_btn.connect_clicked(glib::clone!(@weak ui => move |_| {
+        if ui.transfer_tab.get() == TransferTab::Finished {
+            for row in ui.transfer_list_box.children() {
+                ui.transfer_list_box.remove(&row);
+            }
+        }
         clear_finished_transfers(&mut ui.transfers.borrow_mut());
-        ui.rebuild_transfer_list();
+        ui.sync_transfer_list();
         ui.update_transfer_badges();
     }));
 
@@ -5824,7 +6295,7 @@ fn build(app: &Application) {
         glib::timeout_add_local_once(Duration::from_millis(90), move || {
             if let Some(ui) = ui_weak.upgrade() {
                 if ui.search_seq.get() == seq {
-                    ui.populate_model(&query);
+                    ui.populate_model(query, false, Default::default(), None);
                     ui.update_actions();
                 }
             }
@@ -5948,7 +6419,7 @@ fn build(app: &Application) {
     );
     ui.window.connect_delete_event(
         glib::clone!(@weak ui, @weak root_paned, @strong tracked_state => @default-return glib::Propagation::Proceed, move |win, _| {
-            if ui.busy.get() || ui.active_ops.get() > 0 || ui.has_active_transfers() {
+            if ui.busy.get() || ui.active_ops.get() > 0 || ui.has_active_transfers() || ui.sync.busy() {
                 ui.notify(NoticeKind::Warning, "当前传输或文件操作完成后即可关闭窗口。");
                 glib::Propagation::Stop
             } else {
@@ -5963,7 +6434,7 @@ fn build(app: &Application) {
                     }
                 }
                 save_window_state(state);
-                save_disk_dir_cache(&ui.dir_cache.borrow());
+                save_disk_dir_cache(&ui.dir_cache.borrow().values);
                 glib::Propagation::Proceed
             }
         }),
@@ -6060,6 +6531,20 @@ mod tests {
         assert_eq!(account_name(&roots, Some(&roots[1])), "second@example.com");
     }
     #[test]
+    fn preview_paths_isolate_same_names_and_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |id, checksum| {
+            preview_path(dir.path(), id, checksum, "a.md", "text/plain").unwrap()
+        };
+        let first = path("A", Some("v1"));
+        assert_ne!(first, path("B", Some("v1")));
+        assert_ne!(first, path("A", Some("v2")));
+        assert_ne!(path("A", None), path("B", None));
+        assert_eq!(first.file_name().unwrap(), "a.md");
+        assert!(first.parent().unwrap().is_dir());
+    }
+
+    #[test]
     fn preview_recognizes_images_with_generic_metadata() {
         assert!(is_preview_image(
             "Pasted image.PNG",
@@ -6068,6 +6553,47 @@ mod tests {
         assert!(is_preview_image("photo", "image/jpeg"));
         assert!(!is_preview_image("paper.pdf", "application/pdf"));
     }
+    #[test]
+    fn append_requires_completed_unchanged_prefix_and_same_filter() {
+        let mut entries = vec![Entry {
+            id: "a".into(),
+            name: "file".into(),
+            mime: "text/plain".into(),
+            size: 10,
+            modified: 0,
+            checksum: None,
+            is_dir: false,
+        }];
+        let old = entries.clone();
+        let mut next = entries[0].clone();
+        next.id = "b".into();
+        entries.push(next);
+        assert!(can_append_rows(&old, &entries, 1, "file", "file"));
+        assert!(!can_append_rows(&old, &entries, 0, "", ""));
+        assert!(!can_append_rows(&old, &entries, 1, "file", ""));
+        entries[0].size += 1;
+        assert!(!can_append_rows(&old, &entries, 1, "", ""));
+        assert!(!can_append_rows(&old, &[], 1, "", ""));
+    }
+
+    #[test]
+    fn directory_batches_are_bounded_and_cover_all_rows() {
+        let mut start = 0;
+        let mut rows = Vec::new();
+        while start < 10_003 {
+            let batch = row_batch(start, 10_003);
+            assert!(
+                !batch.is_empty() && batch.len() <= 128,
+                "batch size {}",
+                batch.len()
+            );
+            start = batch.end;
+            rows.extend(batch);
+        }
+        assert_eq!(rows, (0..10_003).collect::<Vec<_>>());
+        assert!(row_batch(0, 0).is_empty());
+    }
+
     #[test]
     fn navigation_uses_ids_even_for_duplicate_titles() {
         assert_eq!(parent_id(&vec![]), "root");
@@ -6263,12 +6789,16 @@ mod tests {
             id,
             kind,
             title: format!("item-{id}"),
+            is_dir: false,
+            size_text: "--".into(),
             detail: String::new(),
+            finished_date: None,
             fraction: 0.0,
             pulsing: false,
             status,
             local_path: None,
             cancel: None,
+            row: None,
             row_bar: None,
             row_detail: None,
         };
